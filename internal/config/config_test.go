@@ -1,0 +1,130 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestLoadDefaultsAndValidation(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("APP_ENV", "development")
+	t.Setenv("EMAIL_PROVIDER", "log")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTPAddr != ":8080" || cfg.AccessTTL == 0 || cfg.TierLimits[1].PayoutPerTransactionKobo == 0 {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+	if cfg.PaystackEnabled {
+		t.Fatal("paystack should be disabled without a secret key")
+	}
+}
+
+func TestLoadRejectsMissingSecrets(t *testing.T) {
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("JWT_SECRET", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected validation error")
+	}
+}
+
+func TestProductionRejectsLogEmail(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p", 16))
+	t.Setenv("EMAIL_PROVIDER", "log")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected production email validation error")
+	}
+}
+
+func TestPaystackPreferredBankIsOptional(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("EMAIL_PROVIDER", "log")
+	t.Setenv("PAYSTACK_PREFERRED_BANK", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PaystackPreferredBank != "" {
+		t.Fatalf("expected no default bank, got %q", cfg.PaystackPreferredBank)
+	}
+
+	t.Setenv("PAYSTACK_PREFERRED_BANK", "example-bank")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.PaystackPreferredBank != "example-bank" {
+		t.Fatalf("env override not applied: %q", cfg.PaystackPreferredBank)
+	}
+}
+
+func TestInvalidTierDefaultsAreZeroSafe(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("EMAIL_PROVIDER", "log")
+	t.Setenv("KYC_TIER1_PAYOUT_PER_TXN_KOBO", "not-a-number")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TierLimits[1].PayoutPerTransactionKobo != 5_000_000 {
+		t.Fatalf("expected fallback, got %d", cfg.TierLimits[1].PayoutPerTransactionKobo)
+	}
+}
+
+func TestLoadReadsDotEnv(t *testing.T) {
+	dir := t.TempDir()
+	env := strings.Join([]string{
+		"DATABASE_URL=postgres://localhost/from-dotenv",
+		"JWT_SECRET=" + strings.Repeat("d", 32),
+		`EMAIL_FROM="PaySplit <no-reply@paysplit.local>"`,
+		"SMTP_HOST=smtp.example.com",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("JWT_SECRET", "")
+	t.Setenv("EMAIL_FROM", "")
+	t.Setenv("SMTP_HOST", "")
+	t.Setenv("EMAIL_PROVIDER", "smtp")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DatabaseURL != "postgres://localhost/from-dotenv" || cfg.SMTPHost != "smtp.example.com" {
+		t.Fatalf("dotenv values not loaded: %+v", cfg)
+	}
+	if cfg.EmailFrom != "PaySplit <no-reply@paysplit.local>" {
+		t.Fatalf("quoted value not unquoted: %q", cfg.EmailFrom)
+	}
+}
+
+func TestLoadEnvTakesPrecedenceOverDotEnv(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("DATABASE_URL=postgres://localhost/from-dotenv\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("DATABASE_URL", "postgres://localhost/from-shell")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("EMAIL_PROVIDER", "log")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DatabaseURL != "postgres://localhost/from-shell" {
+		t.Fatalf("environment should win over .env, got %q", cfg.DatabaseURL)
+	}
+}
