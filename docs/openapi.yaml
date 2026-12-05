@@ -1,0 +1,1586 @@
+openapi: 3.1.0
+info:
+  title: PaySplit API
+  version: 1.0.0
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+  description: |
+    PaySplit automatically distributes incoming salary payments into savings and
+    beneficiary payouts according to user-defined rules, backed by a double-entry
+    ledger.
+
+    **Money is always an integer in kobo** (₦1 = 100 kobo). Percentage rules use
+    basis points (`1000` = 10%). The split engine applies rules in ascending
+    priority order (ties broken by rule id), floors percentage amounts to the
+    kobo and keeps any remainder in the collection wallet. The invariant
+    `incoming = allocated + remainder` always holds.
+
+    Authentication uses short-lived JWT access tokens plus rotating, revocable
+    refresh tokens. Money-moving endpoints require an `Idempotency-Key` header.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+  - url: https://paysplit-api.onrender.com
+    description: Hosted demo (configuration dependent)
+tags:
+  - name: Auth
+  - name: Users
+  - name: KYC
+  - name: Wallets
+  - name: Beneficiaries
+  - name: Split rules
+  - name: Split execution
+  - name: Payouts
+  - name: Schedules
+  - name: Payments
+  - name: Webhooks
+  - name: Admin
+  - name: Health
+
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, const: ok }
+
+  /readyz:
+    get:
+      tags: [Health]
+      summary: Readiness probe (checks PostgreSQL)
+      security: []
+      responses:
+        '200':
+          description: Ready
+        '503':
+          description: Database unreachable
+
+  /v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Create an account
+      security: []
+      description: Creates the user, their collection and savings wallets, and sends an email-verification link.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRequest' }
+            example:
+              email: ada@example.com
+              password: correct-horse-battery
+              first_name: Ada
+              last_name: Okafor
+              phone: "+2348012345678"
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+                  message: { type: string }
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Sign in
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+            example: { email: ada@example.com, password: correct-horse-battery }
+      responses:
+        '200':
+          description: Token pair
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TokenPair' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Email not verified or account inactive
+
+  /v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate a refresh token
+      security: []
+      description: The presented refresh token is revoked and replaced. Reusing an already-rotated token revokes the whole token family.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '200':
+          description: New token pair
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/TokenPair' }
+        '400':
+          $ref: '#/components/responses/BadRequest'
+
+  /v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke a refresh-token family
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RefreshRequest' }
+      responses:
+        '204': { description: Revoked }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Verify an email address with a single-use token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenRequest' }
+      responses:
+        '200': { description: Email verified }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Resend the verification email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmailRequest' }
+      responses:
+        '202': { description: Accepted (never reveals whether the account exists) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Request a password reset email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EmailRequest' }
+      responses:
+        '202': { description: Accepted (never reveals whether the account exists) }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /v1/auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Reset a password with a single-use token
+      security: []
+      description: Revokes every refresh token belonging to the user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: { type: string }
+                password: { type: string, minLength: 10 }
+      responses:
+        '200': { description: Password updated }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/users/me:
+    get:
+      tags: [Users]
+      summary: Get the current profile
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [Users]
+      summary: Update the current profile
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                first_name: { type: string, maxLength: 100 }
+                last_name: { type: string, maxLength: 100 }
+                phone: { type: [string, 'null'] }
+      responses:
+        '200':
+          description: Updated profile
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/kyc/status:
+    get:
+      tags: [KYC]
+      summary: Current KYC state and latest attempts
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: KYC status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      kyc_status: { type: string }
+                      kyc_tier: { type: integer, minimum: 0, maximum: 3 }
+                      verifications:
+                        type: array
+                        items: { $ref: '#/components/schemas/Verification' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/kyc/nin:
+    post:
+      tags: [KYC]
+      summary: Verify a NIN (National Identification Number)
+      description: |
+        The raw NIN is validated, sent to Bytid (`POST /v1/identity/nin`) and
+        discarded; only a masked value is stored. Optional first_name,
+        last_name and dob are compared by Bytid and reported in
+        field_matches. A successful NIN grants tier 1. Requires BYTID_API_KEY;
+        without it this returns 503 rather than a fabricated success. In the
+        Bytid sandbox, numbers ending 00 are not_found and 99 simulate a
+        registry outage.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nin]
+              properties:
+                nin: { type: string, pattern: '^\d{11}$' }
+                first_name: { type: string }
+                last_name: { type: string }
+                dob: { type: string, description: YYYY-MM-DD }
+            example: { nin: "12345678901", first_name: Adaeze, last_name: Okafor, dob: "1990-01-15" }
+      responses:
+        '200':
+          description: Verification outcome
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      verification: { $ref: '#/components/schemas/Verification' }
+                      kyc_status: { type: string }
+                      kyc_tier: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid or rejected identity details }
+        '502': { description: Provider temporarily unavailable }
+        '503': { description: KYC provider not configured }
+
+  /v1/kyc/bvn:
+    post:
+      tags: [KYC]
+      summary: Verify a BVN (Bank Verification Number)
+      description: |
+        Sends the BVN to Bytid (`POST /v1/identity/bvn`) with the name/DOB to
+        compare. A successful BVN grants tier 2. Raw BVN values are never
+        stored or logged. Sandbox record: ADAEZE TEST OKAFOR, 1990-01-15.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bvn, first_name, last_name]
+              properties:
+                bvn: { type: string, pattern: '^\d{11}$' }
+                first_name: { type: string }
+                last_name: { type: string }
+                dob: { type: string, description: YYYY-MM-DD }
+            example: { bvn: "12345678901", first_name: Adaeze, last_name: Okafor, dob: "1990-01-15" }
+      responses:
+        '200': { description: Verification outcome }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid or rejected identity details }
+        '502': { description: Provider temporarily unavailable }
+        '503': { description: KYC provider not configured }
+
+  /v1/kyc/nin/face-match:
+    post:
+      tags: [KYC]
+      summary: Verify a NIN with a required face match
+      description: |
+        Like `POST /v1/kyc/nin`, plus a face match against the NIN record photo
+        via Bytid `POST /v1/identity/nin/face-match`. Supply exactly one of
+        `selfie_image` (base64; liveness is reported not_checked, so this alone
+        does not prove liveness) or `liveness_session_id` (a passed Bytid
+        liveness session; its face is matched and liveness is passed).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nin]
+              properties:
+                nin: { type: string, pattern: '^\d{11}$' }
+                first_name: { type: string }
+                last_name: { type: string }
+                dob: { type: string }
+                selfie_image: { type: string, description: Base64 JPEG/PNG/WEBP, max ~8MB at the provider }
+                liveness_session_id: { type: string }
+            example: { nin: "12345678901", liveness_session_id: "5f1d9c2a-3b7e-4c0d-8a6f-2e9b1c4d7a30" }
+      responses:
+        '200': { description: Verification outcome }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid, rejected, or missing face-match input }
+        '502': { description: Provider temporarily unavailable }
+        '503': { description: KYC provider not configured }
+
+  /v1/kyc/bvn/face-match:
+    post:
+      tags: [KYC]
+      summary: Verify a BVN with a required face match
+      description: |
+        Like `POST /v1/kyc/bvn`, plus a face match via Bytid
+        `POST /v1/identity/bvn/face-match`. Supply exactly one of
+        `selfie_image` or `liveness_session_id`. A selfie-only match grants
+        tier 2 (liveness not_checked); a match driven by a passed liveness
+        session grants tier 3.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [bvn, first_name, last_name]
+              properties:
+                bvn: { type: string, pattern: '^\d{11}$' }
+                first_name: { type: string }
+                last_name: { type: string }
+                dob: { type: string }
+                selfie_image: { type: string }
+                liveness_session_id: { type: string }
+            example: { bvn: "12345678901", first_name: Adaeze, last_name: Okafor, dob: "1990-01-15", liveness_session_id: "5f1d9c2a-3b7e-4c0d-8a6f-2e9b1c4d7a30" }
+      responses:
+        '200': { description: Verification outcome }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid, rejected, or missing face-match input }
+        '502': { description: Provider temporarily unavailable }
+        '503': { description: KYC provider not configured }
+
+  /v1/kyc/liveness/sessions:
+    post:
+      tags: [KYC]
+      summary: Create a Bytid liveness session
+      description: |
+        Creates a hosted Bytid liveness session (`POST /v1/liveness/sessions`)
+        and a pending PaySplit liveness verification. Send the user to the
+        returned `url` to complete the ~20s camera check. The result arrives
+        via the signed Bytid webhook, by polling
+        `GET /v1/kyc/liveness/{id}`, or (sandbox only) the simulate route.
+        A passed session upgrades tier 2+ users to tier 3.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                redirect_url: { type: string, description: HTTPS URL Bytid redirects the user to (http only for localhost) }
+      responses:
+        '201': { description: Liveness session created }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid redirect_url }
+        '502': { description: Provider temporarily unavailable }
+        '503': { description: KYC provider not configured }
+
+  /v1/kyc/liveness/{id}:
+    get:
+      tags: [KYC]
+      summary: Get and reconcile a liveness session
+      description: |
+        Polls Bytid `GET /v1/liveness/sessions/{id}` for the user's session
+        (the verification id returned at creation) and applies the outcome:
+        passed upgrades tier 2+ to tier 3, failed rejects, expired fails.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Liveness session state }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid or unknown liveness session }
+        '503': { description: KYC provider not configured }
+
+  /v1/kyc/liveness/{id}/simulate:
+    post:
+      tags: [KYC]
+      summary: Simulate a liveness result (Bytid sandbox only)
+      description: |
+        Sandbox-only testing hook: finishes the session via Bytid
+        `POST /v1/liveness/sessions/{id}/simulate` with outcome passed,
+        failed or expired and reconciles it. Returns 503 with a live
+        (uvk_live_) key; never available in production use.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [outcome]
+              properties:
+                outcome: { type: string, enum: [passed, failed, expired] }
+      responses:
+        '200': { description: Simulated session state }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid outcome or session }
+        '503': { description: KYC provider not configured or not a sandbox key }
+
+  /v1/wallets:
+    get:
+      tags: [Wallets]
+      summary: List the current user's wallets
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Collection and savings wallets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Wallet' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/wallets/{walletID}:
+    get:
+      tags: [Wallets]
+      summary: Get one wallet
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/WalletID'
+      responses:
+        '200':
+          description: Wallet
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Wallet' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/wallets/{walletID}/transactions:
+    get:
+      tags: [Wallets]
+      summary: Wallet transaction history
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/WalletID'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Ledger entries (newest first)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/StatementEntry' }
+                  limit: { type: integer }
+                  offset: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/wallets/{walletID}/statement:
+    get:
+      tags: [Wallets]
+      summary: Wallet statement filtered by time
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/WalletID'
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200': { description: Statement entries }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/wallets/{walletID}/receipts/{entryID}:
+    get:
+      tags: [Wallets]
+      summary: Receipt for a ledger entry
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/WalletID'
+        - name: entryID
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Receipt
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Receipt' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/banks:
+    get:
+      tags: [Beneficiaries]
+      summary: Nigerian bank directory (via Paystack, cached 1h)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Banks
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Bank' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { description: Banking provider not configured }
+
+  /v1/beneficiaries:
+    get:
+      tags: [Beneficiaries]
+      summary: List beneficiaries
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Beneficiaries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Beneficiary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Beneficiaries]
+      summary: Add a beneficiary
+      description: Resolves the account with the bank and registers a Paystack transfer recipient before saving.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, bank_code, account_number]
+              properties:
+                name: { type: string, maxLength: 120 }
+                bank_code: { type: string }
+                bank_name: { type: string }
+                account_number: { type: string, pattern: '^\d{10}$' }
+            example: { name: Mother, bank_code: "058", bank_name: GTBank, account_number: "0123456789" }
+      responses:
+        '201':
+          description: Beneficiary created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Beneficiary' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { description: Account could not be validated }
+        '503': { description: Banking provider not configured }
+
+  /v1/beneficiaries/resolve:
+    post:
+      tags: [Beneficiaries]
+      summary: Resolve an account number to an account name
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account_number, bank_code]
+              properties:
+                account_number: { type: string, pattern: '^\d{10}$' }
+                bank_code: { type: string }
+      responses:
+        '200':
+          description: Resolved account
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      account_number: { type: string }
+                      account_name: { type: string }
+                      bank_code: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid account }
+
+  /v1/beneficiaries/{id}:
+    get:
+      tags: [Beneficiaries]
+      summary: Get a beneficiary
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BeneficiaryID'
+      responses:
+        '200': { description: Beneficiary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Beneficiaries]
+      summary: Update a beneficiary
+      description: Changing the bank or account re-resolves it and registers a new transfer recipient.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BeneficiaryID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                bank_code: { type: string }
+                bank_name: { type: string }
+                account_number: { type: string }
+      responses:
+        '200': { description: Updated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Invalid account }
+    delete:
+      tags: [Beneficiaries]
+      summary: Archive a beneficiary
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/BeneficiaryID'
+      responses:
+        '204': { description: Archived }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/split-rules:
+    get:
+      tags: [Split rules]
+      summary: List split rules
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: active
+          in: query
+          description: When true, only active rules are returned.
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Rules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/SplitRule' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Split rules]
+      summary: Create a split rule
+      description: |
+        Active percentage-based rules (percentage + savings with a percentage)
+        are validated to sum to at most 100%. Fixed rules are validated against
+        the incoming amount by the split engine at execution time.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SplitRuleInput' }
+            examples:
+              fixed:
+                value: { name: Mother, type: fixed, amount_kobo: 10000000, beneficiary_id: "6f2c1a7e-2b4d-4c8a-9e1f-0a1b2c3d4e5f", priority: 20 }
+              percentage:
+                value: { name: Invest, type: percentage, percentage_bps: 1000, beneficiary_id: "6f2c1a7e-2b4d-4c8a-9e1f-0a1b2c3d4e5f", priority: 10 }
+              savings:
+                value: { name: Savings, type: savings, percentage_bps: 500, priority: 40 }
+      responses:
+        '201':
+          description: Rule created
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SplitRule' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: 'Invalid rule, unknown beneficiary or conflicting percentages' }
+
+  /v1/split-rules/{id}:
+    patch:
+      tags: [Split rules]
+      summary: Update a split rule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RuleID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SplitRuleInput' }
+      responses:
+        '200': { description: Updated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Invalid or conflicting rule }
+    delete:
+      tags: [Split rules]
+      summary: Delete a split rule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RuleID'
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/split-rules/{id}/activate:
+    post:
+      tags: [Split rules]
+      summary: Activate a split rule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RuleID'
+      responses:
+        '200': { description: Activated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Activation would exceed 100% }
+
+  /v1/split-rules/{id}/deactivate:
+    post:
+      tags: [Split rules]
+      summary: Deactivate a split rule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/RuleID'
+      responses:
+        '200': { description: Deactivated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/splits/preview:
+    post:
+      tags: [Split execution]
+      summary: Preview a split without moving money
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AmountRequest' }
+            example: { amount_kobo: 60000000 }
+      responses:
+        '200':
+          description: Deterministic allocation result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SplitPreview' }
+              example:
+                data:
+                  incoming_amount_kobo: 60000000
+                  total_allocated_kobo: 24000000
+                  remainder_kobo: 36000000
+                  allocations:
+                    - { rule_id: "8b1c2d3e-4f5a-6b7c-8d9e-0f1a2b3c4d5e", kind: payout, beneficiary_id: "6f2c1a7e-2b4d-4c8a-9e1f-0a1b2c3d4e5f", amount_kobo: 6000000 }
+                    - { rule_id: "9c2d3e4f-5a6b-7c8d-9e0f-1a2b3c4d5e6f", kind: payout, beneficiary_id: "6f2c1a7e-2b4d-4c8a-9e1f-0a1b2c3d4e5f", amount_kobo: 10000000 }
+                    - { rule_id: "a13e4f5a-6b7c-8d9e-0f1a-2b3c4d5e6f70", kind: savings, amount_kobo: 3000000 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { description: Invalid amount or rules insufficient for the amount }
+
+  /v1/splits/execute:
+    post:
+      tags: [Split execution]
+      summary: Execute a split against the collection wallet
+      description: |
+        Runs the active rules against an existing collection-wallet balance,
+        moves savings allocations immediately, reserves funds for payouts and
+        queues the transfers. No external bank account is ever debited.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AmountRequest' }
+      responses:
+        '202':
+          description: Execution accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Execution' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: Idempotent request still in progress }
+        '422': { description: 'Insufficient balance, insufficient funds for fixed rules or conflicting rules' }
+
+  /v1/splits/executions:
+    get:
+      tags: [Split execution]
+      summary: List split executions
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Executions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Execution' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/splits/executions/{id}:
+    get:
+      tags: [Split execution]
+      summary: Get an execution with allocations
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Execution
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Execution' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/payouts:
+    get:
+      tags: [Payouts]
+      summary: List payouts
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Payouts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Payout' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/payouts/{id}:
+    get:
+      tags: [Payouts]
+      summary: Get a payout
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200': { description: Payout }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/payouts/{id}/retry:
+    post:
+      tags: [Payouts]
+      summary: Retry a failed payout
+      description: Re-reserves wallet funds and queues a new provider attempt. Only failed payouts can be retried.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202': { description: Retry queued }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: Payout is not retryable }
+        '422': { description: 'Insufficient balance or KYC limit exceeded' }
+
+  /v1/schedules:
+    get:
+      tags: [Schedules]
+      summary: List pay-cycle schedules
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Schedules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Schedule' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Schedules]
+      summary: Create a schedule
+      description: Monthly, weekly or biweekly. When amount_kobo is omitted the collection wallet balance at run time is split.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleInput' }
+            example: { frequency: monthly, day_of_month: 25, amount_kobo: 60000000 }
+      responses:
+        '201': { description: Created }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/schedules/{id}:
+    patch:
+      tags: [Schedules]
+      summary: Update a schedule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleInput' }
+      responses:
+        '200': { description: Updated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Schedules]
+      summary: Delete a schedule
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/payments/virtual-account:
+    get:
+      tags: [Payments]
+      summary: Get the collection virtual account
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Virtual account
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/VirtualAccount' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Not provisioned yet }
+    post:
+      tags: [Payments]
+      summary: Provision a dedicated collection account
+      description: Creates a Paystack customer and dedicated virtual account. Requires Paystack test-mode credentials; returns 503 when unconfigured.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Provisioned
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/VirtualAccount' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '502': { description: Provider error }
+        '503': { description: Payment provider not configured }
+
+  /v1/webhooks/paystack:
+    post:
+      tags: [Webhooks]
+      summary: Paystack event callback
+      description: |
+        Authenticated by `X-Paystack-Signature` (hex HMAC-SHA512 of the raw body
+        keyed with the Paystack secret key). Events are stored with a unique
+        (provider, event_id) constraint and processed idempotently. Relevant
+        events: `charge.success` (salary deposit), `transfer.success`,
+        `transfer.failed`, `transfer.reversed`.
+      security: [{ paystackSignature: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200': { description: Received or duplicate }
+        '400': { description: Invalid payload }
+        '401': { description: Invalid signature }
+
+  /v1/webhooks/bytid:
+    post:
+      tags: [Webhooks]
+      summary: Bytid KYC callback
+      description: |
+        Bytid-signed webhook (`verification.completed`, `liveness.completed`,
+        and other Bytid event types, which are acknowledged without effect).
+        Authenticated by the `Bytid-Signature` header:
+        `t=<unix seconds>,v1=<hex HMAC-SHA256(BYTID_WEBHOOK_SECRET,
+        "<t>.<raw body>")>`. Signatures older than five minutes are rejected.
+        Events are deduplicated on the Bytid event id. For verification
+        events the outcome is mapped fail-closed: verified + matching fields
+        (+ matched face when the check required one) succeeds, not_found /
+        face not_matched / field mismatch rejects, provider failed /
+        face unavailable fails. A liveness success only upgrades tier 2+
+        users to tier 3.
+      security: [{ bytidSignature: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+            example:
+              id: evt_4c1e9f0a6f3d2b1c9e770b7c
+              type: liveness.completed
+              created_at: "2026-09-27T10:00:02.000Z"
+              environment: test
+              data: { id: "5f1d9c2a-3b7e-4c0d-8a6f-2e9b1c4d7a30", reference: "paysplit-3bb497ba-9d54-41cd-937e-02d0d2d52cc4", status: passed }
+      responses:
+        '200': { description: Received }
+        '401': { description: Invalid signature }
+        '503': { description: Webhook secret not configured }
+
+  /v1/admin/ledger/reconciliation:
+    get:
+      tags: [Admin]
+      summary: Recompute ledger balances and wallet projections
+      description: Admin only. Returns 409 with drift details if stored balances differ from posted entries or if debits and credits are not globally equal.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Ledger is balanced
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ReconciliationResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: Drift detected
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/ReconciliationResult' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    paystackSignature:
+      type: apiKey
+      in: header
+      name: X-Paystack-Signature
+    bytidSignature:
+      type: apiKey
+      in: header
+      name: Bytid-Signature
+
+  parameters:
+    WalletID:
+      name: walletID
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    BeneficiaryID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    RuleID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Unique client-generated key (max 255 chars). Repeating the same request replays the stored response; reusing it for a different request returns 422.
+      schema: { type: string, maxLength: 255 }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: unauthenticated, message: A valid bearer token is required. }
+    Forbidden:
+      description: Authenticated but not permitted
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource not found (also used for resources owned by another user)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Resource already exists or request is still in progress
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: Field-level validation failure
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ValidationError' }
+          example:
+            error:
+              code: validation_failed
+              message: One or more fields are invalid.
+              details: { email: Email is required. }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: invalid_request }
+            message: { type: string, example: Request body is not valid JSON. }
+            details:
+              type: object
+              additionalProperties: { type: string }
+    ValidationError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, const: validation_failed }
+            message: { type: string }
+            details:
+              type: object
+              additionalProperties: { type: string }
+    RegisterRequest:
+      type: object
+      required: [email, password, first_name]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 10 }
+        first_name: { type: string, maxLength: 100 }
+        last_name: { type: string, maxLength: 100 }
+        phone: { type: string, maxLength: 20 }
+    User:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        first_name: { type: string }
+        last_name: { type: string }
+        phone: { type: [string, 'null'] }
+        role: { type: string, enum: [user, admin] }
+        status: { type: string, enum: [active, suspended, deleted] }
+        email_verified_at: { type: [string, 'null'], format: date-time }
+        kyc_status: { type: string, enum: [not_started, pending, verified, rejected] }
+        kyc_tier: { type: integer, minimum: 0, maximum: 3 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    TokenPair:
+      type: object
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, const: Bearer }
+        expires_in: { type: integer, description: Access token lifetime in seconds }
+        expires_at: { type: string, format: date-time }
+        user: { $ref: '#/components/schemas/User' }
+    RefreshRequest:
+      type: object
+      required: [refresh_token]
+      properties:
+        refresh_token: { type: string }
+    TokenRequest:
+      type: object
+      required: [token]
+      properties:
+        token: { type: string }
+    EmailRequest:
+      type: object
+      required: [email]
+      properties:
+        email: { type: string, format: email }
+    Verification:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        id_type: { type: string, enum: [nin, bvn, liveness] }
+        identifier_masked: { type: string, example: "****8901" }
+        status: { type: string, enum: [pending, verified, rejected, failed] }
+        tier_awarded: { type: [integer, 'null'] }
+        provider: { type: string, example: bytid }
+        provider_reference: { type: [string, 'null'] }
+        provider_verification_id: { type: [string, 'null'] }
+        face_match_status: { type: [string, 'null'], enum: [matched, not_matched, unavailable, null] }
+        liveness_status: { type: [string, 'null'], enum: [pending, passed, failed, expired, not_checked, null] }
+        failure_reason: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+    Wallet:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        type: { type: string, enum: [collection, savings] }
+        currency: { type: string, example: NGN }
+        available_balance_kobo: { type: integer, format: int64 }
+        reserved_balance_kobo: { type: integer, format: int64 }
+        version: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    StatementEntry:
+      type: object
+      properties:
+        entry_id: { type: string, format: uuid }
+        transaction_id: { type: string, format: uuid }
+        reference: { type: string }
+        kind: { type: string, example: deposit }
+        description: { type: string }
+        direction: { type: string, enum: [debit, credit] }
+        amount_kobo: { type: integer, format: int64 }
+        balance_before_kobo: { type: integer, format: int64 }
+        balance_after_kobo: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    Receipt:
+      type: object
+      properties:
+        entry: { $ref: '#/components/schemas/StatementEntry' }
+        account_code: { type: string }
+        account_name: { type: string }
+        wallet_id: { type: string, format: uuid }
+        wallet_type: { type: string }
+        user_id: { type: string, format: uuid }
+        transaction_at: { type: string, format: date-time }
+    Bank:
+      type: object
+      properties:
+        name: { type: string }
+        code: { type: string }
+        slug: { type: string }
+    Beneficiary:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        name: { type: string }
+        bank_code: { type: string }
+        bank_name: { type: string }
+        account_number: { type: string }
+        account_name: { type: string }
+        recipient_code: { type: string }
+        status: { type: string, enum: [active, pending, failed, archived] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SplitRule:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        name: { type: string }
+        type: { type: string, enum: [fixed, percentage, savings] }
+        amount_kobo: { type: [integer, 'null'] }
+        percentage_bps: { type: [integer, 'null'] }
+        beneficiary_id: { type: [string, 'null'], format: uuid }
+        priority: { type: integer }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SplitRuleInput:
+      type: object
+      properties:
+        name: { type: string, maxLength: 100 }
+        type: { type: string, enum: [fixed, percentage, savings] }
+        amount_kobo: { type: integer, minimum: 1 }
+        percentage_bps: { type: integer, minimum: 1, maximum: 10000 }
+        beneficiary_id: { type: string, format: uuid }
+        priority: { type: integer, minimum: 0, maximum: 10000, default: 100 }
+        is_active: { type: boolean }
+    AmountRequest:
+      type: object
+      required: [amount_kobo]
+      properties:
+        amount_kobo: { type: integer, minimum: 1, description: Positive amount in kobo }
+    SplitPreview:
+      type: object
+      properties:
+        incoming_amount_kobo: { type: integer }
+        total_allocated_kobo: { type: integer }
+        remainder_kobo: { type: integer }
+        allocations:
+          type: array
+          items:
+            type: object
+            properties:
+              rule_id: { type: string, format: uuid }
+              kind: { type: string, enum: [payout, savings] }
+              beneficiary_id: { type: [string, 'null'], format: uuid }
+              amount_kobo: { type: integer }
+    Allocation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        execution_id: { type: string, format: uuid }
+        rule_id: { type: [string, 'null'], format: uuid }
+        beneficiary_id: { type: [string, 'null'], format: uuid }
+        destination_wallet_id: { type: [string, 'null'], format: uuid }
+        kind: { type: string, enum: [payout, savings] }
+        amount_kobo: { type: integer }
+        status: { type: string, enum: [pending, processing, succeeded, failed] }
+        error: { type: [string, 'null'] }
+    Execution:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        salary_deposit_id: { type: [string, 'null'], format: uuid }
+        reference: { type: string }
+        source: { type: string, enum: [webhook, manual, scheduled] }
+        incoming_amount_kobo: { type: integer }
+        total_allocated_kobo: { type: integer }
+        remainder_kobo: { type: integer }
+        status: { type: string, enum: [pending, processing, completed, partially_failed, failed] }
+        error: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: [string, 'null'], format: date-time }
+        allocations:
+          type: array
+          items: { $ref: '#/components/schemas/Allocation' }
+    Payout:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        execution_id: { type: string, format: uuid }
+        allocation_id: { type: string, format: uuid }
+        beneficiary_id: { type: string, format: uuid }
+        amount_kobo: { type: integer }
+        reference: { type: string }
+        provider: { type: string, example: paystack }
+        status: { type: string, enum: [pending, processing, success, failed, reversed] }
+        transfer_code: { type: [string, 'null'] }
+        provider_reference: { type: [string, 'null'] }
+        attempts: { type: integer }
+        last_error: { type: [string, 'null'] }
+        created_at: { type: string, format: date-time }
+        processed_at: { type: [string, 'null'], format: date-time }
+    Schedule:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        frequency: { type: string, enum: [monthly, weekly, biweekly] }
+        day_of_month: { type: [integer, 'null'] }
+        amount_kobo: { type: [integer, 'null'] }
+        next_run_at: { type: string, format: date-time }
+        last_run_at: { type: [string, 'null'], format: date-time }
+        is_active: { type: boolean }
+    ScheduleInput:
+      type: object
+      properties:
+        frequency: { type: string, enum: [monthly, weekly, biweekly] }
+        day_of_month: { type: integer, minimum: 1, maximum: 28, description: Required for monthly }
+        amount_kobo: { type: integer, minimum: 1 }
+        is_active: { type: boolean }
+    VirtualAccount:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        provider: { type: string, example: paystack }
+        customer_code: { type: [string, 'null'] }
+        account_number: { type: string }
+        account_name: { type: string }
+        bank_name: { type: string }
+        status: { type: string, enum: [active, inactive] }
+    ReconciliationResult:
+      type: object
+      properties:
+        accounts_checked: { type: integer }
+        entries_checked: { type: integer }
+        total_debits_kobo: { type: integer, format: int64 }
+        total_credits_kobo: { type: integer, format: int64 }
+        balanced: { type: boolean }
+        drifts:
+          type: array
+          items:
+            type: object
+            properties:
+              source: { type: string }
+              account_id: { type: string }
+              code: { type: string }
+              stored_balance_kobo: { type: integer }
+              entry_balance_kobo: { type: integer }
+              detail: { type: string }
