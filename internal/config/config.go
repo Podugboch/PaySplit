@@ -90,6 +90,15 @@ type Config struct {
 	// Deposit crediting and manual owner execution continue while set.
 	AutoDistributionSuspended bool
 
+	// SandboxAssessment explicitly opts a publicly hosted deployment
+	// (APP_ENV=production over HTTPS) into SANDBOX payment/KYC providers
+	// only. When false (default), production rejects sandbox provider
+	// endpoints. When true, sandbox endpoints are allowed but live
+	// provider credentials/endpoints are rejected, and every other
+	// production control (HTTPS BASE_URL, secret strength, HMAC keys,
+	// webhook signature checks, unsigned-webhook ban) still applies.
+	SandboxAssessment bool
+
 	KYCProvider string
 
 	BytidEnabled       bool
@@ -228,6 +237,7 @@ func Load() (*Config, error) {
 		SalarySenderHMACKeyVersion:   getenv("SALARY_SENDER_HMAC_KEY_VERSION", "v1"),
 		SalarySenderHMACPreviousKeys: os.Getenv("SALARY_SENDER_HMAC_PREVIOUS_KEYS"),
 		AutoDistributionSuspended:    getBool("AUTO_DISTRIBUTION_SUSPENDED", false),
+		SandboxAssessment:            getBool("SANDBOX_ASSESSMENT", false),
 		KYCIdentityHMACKey:           os.Getenv("KYC_IDENTITY_HMAC_KEY"),
 		KYCIdentityHMACKeyVersion:    getenv("KYC_IDENTITY_HMAC_KEY_VERSION", "v1"),
 		KYCIdentityHMACPreviousKeys:  os.Getenv("KYC_IDENTITY_HMAC_PREVIOUS_KEYS"),
@@ -372,12 +382,15 @@ func (c *Config) validate() error {
 			problems = append(problems, "MONNIFY_CONTRACT_CODE is required when Monnify is enabled")
 		}
 		if c.IsProduction() {
-			if strings.Contains(c.MonnifyBaseURL, "sandbox") {
-				problems = append(problems, "MONNIFY_BASE_URL must not be the sandbox host in production")
+			if strings.Contains(c.MonnifyBaseURL, "sandbox") && !c.SandboxAssessment {
+				problems = append(problems, "MONNIFY_BASE_URL must not be the sandbox host in production (set SANDBOX_ASSESSMENT=true only for an explicitly sandbox assessment deployment)")
 			}
 			if c.MonnifyAllowUnsignedSandboxWebhooks {
 				problems = append(problems, "MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS is not allowed in production")
 			}
+		}
+		if c.SandboxAssessment && !strings.Contains(c.MonnifyBaseURL, "sandbox") {
+			problems = append(problems, "MONNIFY_BASE_URL must be the sandbox host when SANDBOX_ASSESSMENT=true (live endpoints are never allowed in sandbox assessment mode)")
 		}
 	}
 	if c.PaymentProvider == "monnify" && !c.MonnifyEnabled {
@@ -440,6 +453,16 @@ func (c *Config) validate() error {
 	}
 	if c.BytidAPIKey != "" && !strings.HasPrefix(c.BytidAPIKey, "uvk_test_") && !strings.HasPrefix(c.BytidAPIKey, "uvk_live_") {
 		problems = append(problems, "BYTID_API_KEY must be a Bytid API key (uvk_test_… for sandbox or uvk_live_… for live)")
+	}
+	// Sandbox assessment mode accepts sandbox credentials ONLY: a live
+	// key can never be used while the explicit opt-in is set. (Paystack
+	// and Bytid share one API host between test/live, so the key prefix
+	// is the sandbox/live selector; Monnify is selected by base URL.)
+	if c.SandboxAssessment && c.PaystackSecretKey != "" && !strings.HasPrefix(c.PaystackSecretKey, "sk_test_") {
+		problems = append(problems, "PAYSTACK_SECRET_KEY must be a test key (sk_test_...) when SANDBOX_ASSESSMENT=true")
+	}
+	if c.SandboxAssessment && c.BytidAPIKey != "" && !strings.HasPrefix(c.BytidAPIKey, "uvk_test_") {
+		problems = append(problems, "BYTID_API_KEY must be a sandbox key (uvk_test_...) when SANDBOX_ASSESSMENT=true")
 	}
 	if c.RateLimitRPS <= 0 || c.RateLimitBurst <= 0 {
 		problems = append(problems, "RATE_LIMIT_RPS and RATE_LIMIT_BURST must be positive")

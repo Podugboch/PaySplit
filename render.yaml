@@ -74,6 +74,10 @@ services:
       - key: SALARY_SENDER_HMAC_KEY_VERSION
         value: v1
       # Initial-deployment safety holds (runbook §7):
+      # Public HTTPS + sandbox credentials ONLY (test keys are enforced
+      # in code while this is true; live keys/endpoints are rejected).
+      - key: SANDBOX_ASSESSMENT
+        value: "true"
       - key: AUTO_DISTRIBUTION_SUSPENDED
         value: "true"
       - key: ROUTING_AUTO_FAILOVER_ENABLED

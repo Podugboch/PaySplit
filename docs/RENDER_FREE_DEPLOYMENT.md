@@ -117,7 +117,8 @@ resource, no worker service.
 | `AUTO_DISTRIBUTION_SUSPENDED` | `true` initially | lift to `false` only after §7 validation |
 | `ROUTING_AUTO_FAILOVER_ENABLED` | `false` | never enable for assessment |
 | `MONNIFY_MFA_ENABLED` | `true` | never submit OTPs; keep enabled |
-| `MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS` | `false` | startup rejects `true` in production |
+| `MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS` | `false` | startup rejects `true` in production (even in sandbox assessment) |
+| `SANDBOX_ASSESSMENT` | `true` | explicit opt-in: allows sandbox provider endpoints/credentials on production HTTPS; live keys/endpoints are rejected while set. All other production controls still apply |
 | `PAYSTACK_SECRET_KEY`, `PAYSTACK_WEBHOOK_SECRET` | Paystack **test** keys (manual) | webhook secret may fall back to the API secret if unset |
 | `KYC_PROVIDER` | `bytid` | only accepted value |
 | `BYTID_API_KEY`, `BYTID_WEBHOOK_SECRET` | Bytid sandbox (manual) | key must start `uvk_test_` |

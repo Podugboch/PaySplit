@@ -93,6 +93,70 @@ func TestProductionBrevoEmailValidation(t *testing.T) {
 	}
 }
 
+// Sandbox assessment: a publicly hosted (production HTTPS) deployment
+// may use sandbox providers ONLY under the explicit SANDBOX_ASSESSMENT
+// opt-in. Live credentials/endpoints stay rejected, and the unsigned
+// webhook ban and all other production controls are unaffected.
+func TestSandboxAssessmentProductionValidation(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("BASE_URL", "https://example.com")
+	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p", 16))
+	t.Setenv("KYC_IDENTITY_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("SALARY_SENDER_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("EMAIL_PROVIDER", "brevo")
+	t.Setenv("BREVO_API_KEY", "xkeysib-test")
+	t.Setenv("PAYSTACK_SECRET_KEY", "sk_test_example")
+	t.Setenv("BYTID_API_KEY", "uvk_test_example")
+	t.Setenv("MONNIFY_API_KEY", "test-api-key")
+	t.Setenv("MONNIFY_SECRET_KEY", "test-secret-key")
+	t.Setenv("MONNIFY_CONTRACT_CODE", "test-contract")
+	t.Setenv("MONNIFY_BASE_URL", "https://sandbox.monnify.com")
+	t.Setenv("MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS", "false")
+
+	// Without the explicit opt-in, sandbox Monnify in production fails.
+	t.Setenv("SANDBOX_ASSESSMENT", "false")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MONNIFY_BASE_URL must not be the sandbox host in production") {
+		t.Fatalf("sandbox without opt-in: err=%v", err)
+	}
+
+	// With the opt-in, the same sandbox assessment config loads.
+	t.Setenv("SANDBOX_ASSESSMENT", "true")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("sandbox assessment rejected: %v", err)
+	}
+	if !cfg.SandboxAssessment || !cfg.MonnifyEnabled {
+		t.Fatalf("SandboxAssessment=%v MonnifyEnabled=%v", cfg.SandboxAssessment, cfg.MonnifyEnabled)
+	}
+
+	// Unsigned sandbox webhooks stay banned even in assessment mode.
+	t.Setenv("MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS", "true")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS") {
+		t.Fatalf("unsigned webhooks in assessment: err=%v", err)
+	}
+	t.Setenv("MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS", "false")
+
+	// Live Monnify endpoint is rejected in assessment mode.
+	t.Setenv("MONNIFY_BASE_URL", "https://api.monnify.com")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must be the sandbox host when SANDBOX_ASSESSMENT=true") {
+		t.Fatalf("live Monnify endpoint in assessment: err=%v", err)
+	}
+	t.Setenv("MONNIFY_BASE_URL", "https://sandbox.monnify.com")
+
+	// Live Paystack / Bytid credentials are rejected in assessment mode.
+	t.Setenv("PAYSTACK_SECRET_KEY", "sk_live_example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "PAYSTACK_SECRET_KEY must be a test key") {
+		t.Fatalf("live Paystack key in assessment: err=%v", err)
+	}
+	t.Setenv("PAYSTACK_SECRET_KEY", "sk_test_example")
+	t.Setenv("BYTID_API_KEY", "uvk_live_example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BYTID_API_KEY must be a sandbox key") {
+		t.Fatalf("live Bytid key in assessment: err=%v", err)
+	}
+}
+
 func TestPaystackPreferredBankIsOptional(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/test")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
