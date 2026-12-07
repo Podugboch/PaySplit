@@ -1,13 +1,22 @@
-# Render blueprint for a free-tier PaySplit deployment.
+# Render blueprint — ZERO-COST assessment deployment (Stage D).
 #
-# Render's free plan terms change; verify current limits in the dashboard. The
-# worker is a paid background worker on most plans, so a single free web service
-# is the minimum deployment (jobs are then only processed when a worker runs).
+# One free web service runs BOTH processes via /app/supervisor
+# (API + worker as supervised children; see docs/RENDER_FREE_DEPLOYMENT.md
+# for the safety analysis). The database is an existing Supabase project
+# (isolated assessment database) supplied via DATABASE_URL — Render does
+# NOT create a database here, and there is no paid worker service.
+#
+# Before first boot, the owner must set every `sync: false` variable
+# (secrets / site-specific values) in the dashboard, plus:
+#   BASE_URL=https://<your-service>.onrender.com   (required, https)
+#   HTTP_ADDR=:10000                               (Render free web PORT)
+#   AUTO_DISTRIBUTION_SUSPENDED=true               (initial validation)
 services:
   - type: web
     name: paysplit-api
     runtime: docker
     dockerfilePath: ./Dockerfile
+    dockerCommand: /app/supervisor
     plan: free
     region: oregon
     healthCheckPath: /readyz
@@ -16,10 +25,18 @@ services:
         value: production
       - key: APP_NAME
         value: PaySplit
+      # Supabase SESSION-pooler connection string (port 5432), see runbook.
       - key: DATABASE_URL
-        fromDatabase:
-          name: paysplit-db
-          property: connectionString
+        sync: false
+      - key: BASE_URL
+        sync: false
+      # Render free web services listen on PORT 10000 by default; the app
+      # binds HTTP_ADDR (it does not read PORT). Verify in the dashboard
+      # (Settings -> Port) and adjust if Render assigned a different port.
+      - key: HTTP_ADDR
+        value: ":10000"
+      - key: AUTO_MIGRATE
+        value: "true"
       - key: JWT_SECRET
         generateValue: true
       - key: REFRESH_TOKEN_PEPPER
@@ -33,7 +50,7 @@ services:
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_FROM
-        value: PaySplit <no-reply@paysplit.example>
+        sync: false
       - key: PAYSTACK_SECRET_KEY
         sync: false
       - key: PAYSTACK_WEBHOOK_SECRET
@@ -46,13 +63,24 @@ services:
         value: https://api.bytid.com/v1
       - key: BYTID_WEBHOOK_SECRET
         sync: false
+      # Fresh generated keys are correct for a FRESH assessment database.
+      # If you reuse a database whose fingerprints were minted with
+      # existing keys, set these to the EXISTING key material instead
+      # (and SALARY_SENDER_HMAC_PREVIOUS_KEYS for prior versions).
       - key: KYC_IDENTITY_HMAC_KEY
         generateValue: true
       - key: SALARY_SENDER_HMAC_KEY
         generateValue: true
       - key: SALARY_SENDER_HMAC_KEY_VERSION
         value: v1
+      # Initial-deployment safety holds (runbook §7):
       - key: AUTO_DISTRIBUTION_SUSPENDED
+        value: "true"
+      - key: ROUTING_AUTO_FAILOVER_ENABLED
+        value: "false"
+      - key: MONNIFY_MFA_ENABLED
+        value: "true"
+      - key: MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS
         value: "false"
       - key: MONNIFY_API_KEY
         sync: false
@@ -66,78 +94,5 @@ services:
         sync: false
       - key: OPS_ALERT_WEBHOOK_URL
         sync: false
-      - key: AUTO_MIGRATE
-        value: "true"
       - key: CORS_ALLOWED_ORIGINS
-        value: https://paysplit.example
-
-  - type: worker
-    name: paysplit-worker
-    runtime: docker
-    dockerfilePath: ./Dockerfile
-    dockerCommand: /app/worker
-    plan: starter
-    region: oregon
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: paysplit-db
-          property: connectionString
-      - key: JWT_SECRET
-        fromService:
-          type: web
-          name: paysplit-api
-          envVarKey: JWT_SECRET
-      - key: REFRESH_TOKEN_PEPPER
-        fromService:
-          type: web
-          name: paysplit-api
-          envVarKey: REFRESH_TOKEN_PEPPER
-      - key: EMAIL_PROVIDER
-        value: resend
-      - key: RESEND_API_KEY
         sync: false
-      - key: PAYSTACK_SECRET_KEY
-        sync: false
-      - key: KYC_PROVIDER
-        value: bytid
-      - key: BYTID_API_KEY
-        sync: false
-      - key: BYTID_BASE_URL
-        value: https://api.bytid.com/v1
-      - key: KYC_IDENTITY_HMAC_KEY
-        fromService:
-          type: web
-          name: paysplit-api
-          envVarKey: KYC_IDENTITY_HMAC_KEY
-      - key: SALARY_SENDER_HMAC_KEY
-        fromService:
-          type: web
-          name: paysplit-api
-          envVarKey: SALARY_SENDER_HMAC_KEY
-      - key: SALARY_SENDER_HMAC_KEY_VERSION
-        value: v1
-      - key: AUTO_DISTRIBUTION_SUSPENDED
-        value: "false"
-      - key: BYTID_WEBHOOK_SECRET
-        sync: false
-      - key: MONNIFY_API_KEY
-        sync: false
-      - key: MONNIFY_SECRET_KEY
-        sync: false
-      - key: MONNIFY_CONTRACT_CODE
-        sync: false
-      - key: MONNIFY_BASE_URL
-        value: https://sandbox.monnify.com
-      - key: OPS_ALERT_WEBHOOK_URL
-        sync: false
-      - key: AUTO_MIGRATE
-        value: "false"
-
-databases:
-  - name: paysplit-db
-    plan: free
-    region: oregon
-    postgresMajorVersion: "16"
