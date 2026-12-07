@@ -104,6 +104,7 @@ type Config struct {
 	SMTPUsername  string
 	SMTPPassword  string
 	ResendAPIKey  string
+	BrevoAPIKey   string
 
 	CORSAllowedOrigins []string
 
@@ -236,13 +237,14 @@ func Load() (*Config, error) {
 		BytidBaseURL:       getenv("BYTID_BASE_URL", "https://api.bytid.com/v1"),
 		BytidWebhookSecret: os.Getenv("BYTID_WEBHOOK_SECRET"),
 
-		EmailProvider: getenv("EMAIL_PROVIDER", "log"),
+		EmailProvider: strings.ToLower(strings.TrimSpace(getenv("EMAIL_PROVIDER", "log"))),
 		EmailFrom:     getenv("EMAIL_FROM", "PaySplit <no-reply@paysplit.local>"),
 		SMTPHost:      os.Getenv("SMTP_HOST"),
 		SMTPPort:      getInt("SMTP_PORT", 587),
 		SMTPUsername:  os.Getenv("SMTP_USERNAME"),
 		SMTPPassword:  os.Getenv("SMTP_PASSWORD"),
 		ResendAPIKey:  os.Getenv("RESEND_API_KEY"),
+		BrevoAPIKey:   os.Getenv("BREVO_API_KEY"),
 
 		CORSAllowedOrigins: splitCSV(getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:8080")),
 
@@ -348,6 +350,11 @@ func (c *Config) validate() error {
 	if c.IsProduction() && c.BaseURL != "" && !strings.HasPrefix(c.BaseURL, "https://") {
 		problems = append(problems, "BASE_URL must use https in production")
 	}
+	switch c.EmailProvider {
+	case "log", "smtp", "resend", "brevo":
+	default:
+		problems = append(problems, "EMAIL_PROVIDER must be one of log, smtp, resend, brevo")
+	}
 	if c.IsProduction() && c.EmailProvider == "log" {
 		problems = append(problems, "EMAIL_PROVIDER=log is not allowed in production")
 	}
@@ -356,6 +363,9 @@ func (c *Config) validate() error {
 	}
 	if c.EmailProvider == "resend" && c.ResendAPIKey == "" {
 		problems = append(problems, "RESEND_API_KEY is required when EMAIL_PROVIDER=resend")
+	}
+	if c.EmailProvider == "brevo" && c.BrevoAPIKey == "" {
+		problems = append(problems, "BREVO_API_KEY is required when EMAIL_PROVIDER=brevo")
 	}
 	if c.MonnifyEnabled {
 		if c.MonnifyContractCode == "" {

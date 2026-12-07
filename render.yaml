@@ -46,8 +46,8 @@ services:
       - key: JWT_AUDIENCE
         value: paysplit-api
       - key: EMAIL_PROVIDER
-        value: resend
-      - key: RESEND_API_KEY
+        value: brevo
+      - key: BREVO_API_KEY
         sync: false
       - key: EMAIL_FROM
         sync: false
