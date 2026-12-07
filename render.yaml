@@ -1,0 +1,143 @@
+# Render blueprint for a free-tier PaySplit deployment.
+#
+# Render's free plan terms change; verify current limits in the dashboard. The
+# worker is a paid background worker on most plans, so a single free web service
+# is the minimum deployment (jobs are then only processed when a worker runs).
+services:
+  - type: web
+    name: paysplit-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    region: oregon
+    healthCheckPath: /readyz
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: APP_NAME
+        value: PaySplit
+      - key: DATABASE_URL
+        fromDatabase:
+          name: paysplit-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: REFRESH_TOKEN_PEPPER
+        generateValue: true
+      - key: JWT_ISSUER
+        value: paysplit
+      - key: JWT_AUDIENCE
+        value: paysplit-api
+      - key: EMAIL_PROVIDER
+        value: resend
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        value: PaySplit <no-reply@paysplit.example>
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_WEBHOOK_SECRET
+        sync: false
+      - key: KYC_PROVIDER
+        value: bytid
+      - key: BYTID_API_KEY
+        sync: false
+      - key: BYTID_BASE_URL
+        value: https://api.bytid.com/v1
+      - key: BYTID_WEBHOOK_SECRET
+        sync: false
+      - key: KYC_IDENTITY_HMAC_KEY
+        generateValue: true
+      - key: SALARY_SENDER_HMAC_KEY
+        generateValue: true
+      - key: SALARY_SENDER_HMAC_KEY_VERSION
+        value: v1
+      - key: AUTO_DISTRIBUTION_SUSPENDED
+        value: "false"
+      - key: MONNIFY_API_KEY
+        sync: false
+      - key: MONNIFY_SECRET_KEY
+        sync: false
+      - key: MONNIFY_CONTRACT_CODE
+        sync: false
+      - key: MONNIFY_BASE_URL
+        value: https://sandbox.monnify.com
+      - key: MONNIFY_SOURCE_ACCOUNT_NUMBER
+        sync: false
+      - key: OPS_ALERT_WEBHOOK_URL
+        sync: false
+      - key: AUTO_MIGRATE
+        value: "true"
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://paysplit.example
+
+  - type: worker
+    name: paysplit-worker
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: /app/worker
+    plan: starter
+    region: oregon
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: paysplit-db
+          property: connectionString
+      - key: JWT_SECRET
+        fromService:
+          type: web
+          name: paysplit-api
+          envVarKey: JWT_SECRET
+      - key: REFRESH_TOKEN_PEPPER
+        fromService:
+          type: web
+          name: paysplit-api
+          envVarKey: REFRESH_TOKEN_PEPPER
+      - key: EMAIL_PROVIDER
+        value: resend
+      - key: RESEND_API_KEY
+        sync: false
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: KYC_PROVIDER
+        value: bytid
+      - key: BYTID_API_KEY
+        sync: false
+      - key: BYTID_BASE_URL
+        value: https://api.bytid.com/v1
+      - key: KYC_IDENTITY_HMAC_KEY
+        fromService:
+          type: web
+          name: paysplit-api
+          envVarKey: KYC_IDENTITY_HMAC_KEY
+      - key: SALARY_SENDER_HMAC_KEY
+        fromService:
+          type: web
+          name: paysplit-api
+          envVarKey: SALARY_SENDER_HMAC_KEY
+      - key: SALARY_SENDER_HMAC_KEY_VERSION
+        value: v1
+      - key: AUTO_DISTRIBUTION_SUSPENDED
+        value: "false"
+      - key: BYTID_WEBHOOK_SECRET
+        sync: false
+      - key: MONNIFY_API_KEY
+        sync: false
+      - key: MONNIFY_SECRET_KEY
+        sync: false
+      - key: MONNIFY_CONTRACT_CODE
+        sync: false
+      - key: MONNIFY_BASE_URL
+        value: https://sandbox.monnify.com
+      - key: OPS_ALERT_WEBHOOK_URL
+        sync: false
+      - key: AUTO_MIGRATE
+        value: "false"
+
+databases:
+  - name: paysplit-db
+    plan: free
+    region: oregon
+    postgresMajorVersion: "16"
