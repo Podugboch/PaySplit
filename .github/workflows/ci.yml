@@ -1,0 +1,57 @@
+name: CI
+
+# Phase 7: routine CI never requires real provider credentials and cannot
+# initiate external financial transactions. Integration tests use the
+# embedded PostgreSQL provided by testsupport (isolated, per-run) and fake
+# provider HTTP servers; the process crash test is not run here (it is
+# gated and heavy) but its persisted-state equivalents run in the suite.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.11"
+          cache: true
+
+      - name: Formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"; echo "$unformatted"; exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Unit and integration tests (isolated embedded PostgreSQL)
+        run: go test ./... -count=1 -timeout 15m
+
+      - name: Race detection (concurrency-sensitive packages)
+        run: |
+          go test -race ./internal/kyc/ ./internal/payment/... ./internal/auth/ ./internal/middleware/ ./internal/resilience/ ./internal/database/ -count=1
+          go test -race ./tests/ -run 'TestRouting|TestF3|TestF4|TestKYCAudit|TestKYCSecurity|TestPhase7|TestConcurrent' -count=1 -timeout 15m
+
+      - name: Secret scanning (gitleaks)
+        run: |
+          go install github.com/zricethezav/gitleaks/v8@latest
+          "$(go env GOPATH)/bin/gitleaks" detect --source . --no-git --config .gitleaks.toml || \
+            "$(go env GOPATH)/bin/gitleaks" detect --source . --no-git
+
+      - name: Dependency vulnerability scanning (govulncheck)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
