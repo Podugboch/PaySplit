@@ -26,8 +26,30 @@ identification: the confirmation step is a human decision.
 > read-only-verified with disbursements pending Monnify approval. See
 > [Known limitations](#known-limitations-and-outstanding-blockers).
 >
-> Public deployment URL: `https://<your-deployment>.example.com`
-> *(placeholder — set `BASE_URL` once deployed; no public deployment exists yet)*
+### Live deployment (assessment)
+
+- **Live API:** https://paysplit-api-mhxl.onrender.com
+- **Health:** [`GET /healthz`](https://paysplit-api-mhxl.onrender.com/healthz) — HTTP 200 verified
+- **Readiness:** [`GET /readyz`](https://paysplit-api-mhxl.onrender.com/readyz) — HTTP 200 verified (database-backed)
+- **Deployment:** Render Free (single web service running the API and the
+  background worker under the supervisor) with Supabase PostgreSQL — API
+  and worker operational.
+- **Live smoke test (all 5 passed):** registration `201`, login `200`
+  (JWT issued), authenticated profile `GET /v1/users/me` `200`,
+  authenticated wallets `GET /v1/wallets` `200`, unauthenticated wallets
+  `401`.
+- **API references:** [OpenAPI specification](docs/openapi.yaml) ·
+  [Postman collection](postman/PaySplit.postman_collection.json) ·
+  [Technical decisions](docs/TECHNICAL_DECISIONS.md)
+
+> **Outstanding limitations (disclosed):** external sandbox testing is
+> still incomplete — live email delivery (Brevo) and live provider
+> webhook delivery have **not** been verified end-to-end against this
+> deployment, and Monnify disbursements remain pending Monnify approval.
+> Automatic distribution is **intentionally suspended**
+> (`AUTO_DISTRIBUTION_SUSPENDED=true`) for this assessment deployment.
+> Render's free tier also spins the service down when idle, so the first
+> request after inactivity may incur a cold-start delay.
 
 ## Contents
 
