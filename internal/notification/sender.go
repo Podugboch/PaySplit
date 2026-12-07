@@ -130,6 +130,76 @@ func (r ResendSender) Send(ctx context.Context, from, to, subject, body string) 
 	return nil
 }
 
+// BrevoSender delivers through the Brevo HTTP API (v3). This is the
+// free-tier-safe Brevo route: unlike Brevo SMTP relay (ports 25/465/587,
+// blocked on Render free), it uses HTTPS on port 443.
+type BrevoSender struct {
+	APIKey  string
+	From    string
+	Client  *http.Client
+	BaseURL string // override for tests; defaults to the Brevo v3 endpoint
+}
+
+// Send implements Sender.
+func (r BrevoSender) Send(ctx context.Context, from, to, subject, body string) error {
+	if r.APIKey == "" {
+		return ErrNoSender
+	}
+	client := r.Client
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	endpoint := r.BaseURL
+	if endpoint == "" {
+		endpoint = "https://api.brevo.com/v3/smtp/email"
+	}
+	name, email := parseFromAddress(from)
+	sender := map[string]any{"email": email}
+	if name != "" {
+		sender["name"] = name
+	}
+	payload, err := json.Marshal(map[string]any{
+		"sender":      sender,
+		"to":          []map[string]any{{"email": to}},
+		"subject":     subject,
+		"textContent": body,
+	})
+	if err != nil {
+		return fmt.Errorf("brevo encode: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return fmt.Errorf("brevo request: %w", err)
+	}
+	req.Header.Set("api-key", r.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("brevo send: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("brevo status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
+
+// parseFromAddress splits "Name <addr@host>" (or a bare address) into
+// display name and bare email address for providers that need them apart.
+func parseFromAddress(from string) (name, email string) {
+	from = strings.TrimSpace(from)
+	if i := strings.Index(from, "<"); i >= 0 {
+		if j := strings.Index(from[i:], ">"); j >= 0 {
+			email = strings.TrimSpace(from[i+1 : i+j])
+			name = strings.Trim(strings.TrimSpace(from[:i]), `"`)
+			return name, email
+		}
+	}
+	return "", from
+}
+
 func fromAddress(from string) string {
 	if i := strings.Index(from, "<"); i >= 0 {
 		return strings.Trim(from[i:], "<> ")

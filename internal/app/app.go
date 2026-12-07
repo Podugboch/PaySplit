@@ -743,6 +743,8 @@ func buildSender(cfg *config.Config, log *slog.Logger) notification.Sender {
 			Username: cfg.SMTPUsername, Password: cfg.SMTPPassword, From: cfg.EmailFrom}
 	case "resend":
 		return notification.ResendSender{APIKey: cfg.ResendAPIKey, From: cfg.EmailFrom}
+	case "brevo":
+		return notification.BrevoSender{APIKey: cfg.BrevoAPIKey, From: cfg.EmailFrom}
 	default:
 		return notification.LogSender{Logger: log}
 	}

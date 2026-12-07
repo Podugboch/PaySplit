@@ -64,6 +64,35 @@ func TestProductionRejectsLogEmail(t *testing.T) {
 	}
 }
 
+func TestProductionBrevoEmailValidation(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("BASE_URL", "https://example.com")
+	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p", 16))
+	t.Setenv("KYC_IDENTITY_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("SALARY_SENDER_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("EMAIL_PROVIDER", "brevo")
+	t.Setenv("BREVO_API_KEY", "")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BREVO_API_KEY") {
+		t.Fatalf("missing Brevo key: err=%v, want BREVO_API_KEY validation", err)
+	}
+	t.Setenv("BREVO_API_KEY", "xkeysib-test")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("valid Brevo production config rejected: %v", err)
+	}
+	if cfg.EmailProvider != "brevo" {
+		t.Fatalf("EmailProvider=%q", cfg.EmailProvider)
+	}
+	// Unknown providers must fail closed at startup, not silently fall
+	// back to the log sender in production.
+	t.Setenv("EMAIL_PROVIDER", "bogus")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "EMAIL_PROVIDER") {
+		t.Fatalf("unknown provider: err=%v, want EMAIL_PROVIDER validation", err)
+	}
+}
+
 func TestPaystackPreferredBankIsOptional(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://localhost/test")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))

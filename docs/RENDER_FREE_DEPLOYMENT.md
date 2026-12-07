@@ -74,7 +74,7 @@ treated as exposed-by-association and reissued):
 - Bytid sandbox key (`uvk_test_…`) + webhook signing secret
 - Monnify **sandbox** keys/contract (if second-provider reads are wanted;
   disbursements stay pending Monnify approval regardless)
-- Resend API key (step 5)
+- Brevo API key (`xkeysib-…`, step 5)
 
 ## 3. Render service creation **(manual)**
 
@@ -124,9 +124,9 @@ resource, no worker service.
 | `BYTID_BASE_URL` | `https://api.bytid.com/v1` | blueprint value |
 | `MONNIFY_API_KEY`, `MONNIFY_SECRET_KEY`, `MONNIFY_CONTRACT_CODE`, `MONNIFY_SOURCE_ACCOUNT_NUMBER` | Monnify sandbox (manual; optional — leave unset to keep Monnify unregistered) | |
 | `MONNIFY_BASE_URL` | `https://sandbox.monnify.com` | blueprint value |
-| `EMAIL_PROVIDER` | `resend` | see §5 (SMTP is blocked on free tier) |
-| `RESEND_API_KEY` | Resend (manual) | |
-| `EMAIL_FROM` | verified sender, e.g. `PaySplit <onboarding@resend.dev>` for first test or your verified domain (manual) | must be a sender Resend accepts |
+| `EMAIL_PROVIDER` | `brevo` | see §5 (SMTP is blocked on free tier; Brevo uses HTTPS API) |
+| `BREVO_API_KEY` | Brevo API key `xkeysib-…` (manual) | required when `EMAIL_PROVIDER=brevo`; do not enter it as `RESEND_API_KEY` |
+| `EMAIL_FROM` | verified Brevo sender, e.g. `PaySplit <no-reply@<your-verified-domain>>` (manual) | must be a sender/domain verified in Brevo, else sends are rejected |
 | `OPS_ALERT_WEBHOOK_URL` | optional alert receiver | manual/blank |
 | `CORS_ALLOWED_ORIGINS` | exact browser origin(s), e.g. `https://<your-service>.onrender.com` | manual; no wildcard |
 
@@ -145,14 +145,19 @@ but sources stop matching).
 
 ## 5. Email (free-tier route)
 
-Render's free tier blocks outbound SMTP (ports 25/465/587), so the
-Brevo/SMTP sender cannot work here. Use the already-supported
-**Resend HTTPS API** sender (`EMAIL_PROVIDER=resend`): create a Resend
-account/API key, verify a sending domain (or use
-`onboarding@resend.dev` for a first smoke test to your own inbox).
+Render's free tier blocks outbound SMTP (ports 25/465/587), so no SMTP
+sender (including Brevo relay) can work here. Use the **Brevo HTTPS API**
+sender (`EMAIL_PROVIDER=brevo`, `BREVO_API_KEY=xkeysib-…`): in Brevo,
+verify your sending domain/sender, create an API key (Settings → SMTP &
+API → API Keys), and set `EMAIL_FROM` to that verified sender
+(`PaySplit <no-reply@<verified-domain>>`). Do **not** paste the Brevo
+key into `RESEND_API_KEY` — that variable is only read by the Resend
+sender, which calls `api.resend.com` and would reject a Brevo key.
 **Delivery is not verified by this deployment procedure** — send one
 test verification email after deploy and confirm receipt before
-relying on it (blocker B8 remains open until then).
+relying on it (blocker B8 remains open until then). Optionally, after
+that smoke test passes, set `EMAIL_VERIFICATION_REQUIRED=true` so
+unverified users cannot log in; leave it `false` (default) until then.
 
 ## 6. Migrations & B17 detector (before enabling financial ops)
 
@@ -187,7 +192,7 @@ relying on it (blocker B8 remains open until then).
    `api_listening` and worker `worker_started` under the supervisor.
 2. Public probes: `curl https://<service>/healthz` → `{"status":"ok"}`;
    `curl https://<service>/readyz` → `{"status":"ready"}` (DB-backed).
-3. Smoke (sandbox only): register a test user → check Resend delivery
+3. Smoke (sandbox only): register a test user → check Brevo delivery
    of the verification email → login → `GET /v1/kyc/status`.
 4. Provider webhooks (when ready): point Paystack test webhook to
    `https://<service>/v1/webhooks/paystack`, Bytid to
@@ -211,11 +216,11 @@ drops only its own columns/indexes — run it only deliberately).
 ## 9. Manual-actions checklist (owner only)
 
 - [ ] Supabase: create isolated assessment DB/project; copy session-pooler URI
-- [ ] Rotate/reissue sandbox credentials (Paystack, Bytid, Monnify, Resend)
+- [ ] Rotate/reissue sandbox credentials (Paystack, Bytid, Monnify, Brevo)
 - [ ] Render: create blueprint service (free) from `main`; supply all `sync: false` env values
 - [ ] Set `BASE_URL` to the exact `*.onrender.com` origin; confirm `HTTP_ADDR` matches assigned Port
 - [ ] Confirm HMAC strategy: fresh-generated (fresh DB) vs copied existing keys (reused DB)
 - [ ] First deploy; verify migration to version 16 (logs + SQL)
 - [ ] Run B17 detector SQL → 0 rows (or deactivate superseded)
-- [ ] Smoke test §7 (health/ready, register→Resend email→login)
+- [ ] Smoke test §7 (health/ready, register→Brevo email→login)
 - [ ] Configure provider webhook URLs; only then lift `AUTO_DISTRIBUTION_SUSPENDED`
