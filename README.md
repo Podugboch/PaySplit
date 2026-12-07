@@ -51,6 +51,16 @@ identification: the confirmation step is a human decision.
 > Render's free tier also spins the service down when idle, so the first
 > request after inactivity may incur a cold-start delay.
 
+## 🎬 Demo Video
+
+Watch the narrated PaySplit assessment demonstration (**duration 3:09**):
+
+- **▶️ Download the video:** [`PaySplit-Assessment-Demo.mp4`](https://github.com/Podugboch/PaySplit/releases/download/v1.0.0-assessment/PaySplit-Assessment-Demo.mp4)
+- **GitHub Release:** [v1.0.0-assessment — PaySplit — Talent Nation Backend Engineering Assessment](https://github.com/Podugboch/PaySplit/releases/tag/v1.0.0-assessment)
+
+The video is published as a release asset (not committed to git history)
+and walks through the live deployment linked above.
+
 ## Contents
 
 - [The problem](#the-problem) · [The solution](#the-solution) ·
