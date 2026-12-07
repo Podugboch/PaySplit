@@ -1,0 +1,2939 @@
+{
+ "info": {
+  "name": "PaySplit API",
+  "description": "End-to-end collection for the PaySplit fintech backend. Set baseUrl, register, then log in: the login request stores accessToken and refreshToken automatically. All amounts are integer kobo.",
+  "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+ },
+ "variable": [
+  {
+   "key": "baseUrl",
+   "value": "http://localhost:8080"
+  },
+  {
+   "key": "accessToken",
+   "value": ""
+  },
+  {
+   "key": "refreshToken",
+   "value": ""
+  },
+  {
+   "key": "beneficiaryId",
+   "value": ""
+  },
+  {
+   "key": "ruleId",
+   "value": ""
+  },
+  {
+   "key": "walletId",
+   "value": ""
+  },
+  {
+   "key": "executionId",
+   "value": ""
+  },
+  {
+   "key": "payoutId",
+   "value": ""
+  },
+  {
+   "key": "scheduleId",
+   "value": ""
+  },
+  {
+   "key": "paystackSecret",
+   "value": ""
+  },
+  {
+   "key": "bytidWebhookSecret",
+   "value": ""
+  },
+  {
+   "key": "userEmail",
+   "value": "ada@example.com"
+  },
+  {
+   "key": "userPassword",
+   "value": ""
+  },
+  {
+   "key": "entryId",
+   "value": ""
+  },
+  {
+   "key": "userId",
+   "value": ""
+  },
+  {
+   "key": "paystackSignature",
+   "value": ""
+  },
+  {
+   "key": "bytidSignature",
+   "value": ""
+  },
+  {
+   "key": "livenessVerificationId",
+   "value": ""
+  },
+  {
+   "key": "payrollSourceId",
+   "value": ""
+  },
+  {
+   "key": "salaryDepositId",
+   "value": ""
+  }
+ ],
+ "item": [
+  {
+   "name": "Health",
+   "item": [
+    {
+     "name": "Liveness",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/healthz",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "healthz"
+       ]
+      }
+     }
+    },
+    {
+     "name": "Readiness",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/readyz",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "readyz"
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Auth",
+   "item": [
+    {
+     "name": "Register",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/register",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "register"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"email\": \"{{userEmail}}\",\n  \"password\": \"{{userPassword}}\",\n  \"first_name\": \"Ada\",\n  \"last_name\": \"Okafor\",\n  \"phone\": \"+2348012345678\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "pm.test('created', () => pm.response.to.have.status(201));",
+         "const d = pm.response.json().data; if (d) { pm.collectionVariables.set('userId', d.id); }"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Login",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/login",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "login"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"email\": \"{{userEmail}}\",\n  \"password\": \"{{userPassword}}\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "pm.test('ok', () => pm.response.to.have.status(200));",
+         "const d = pm.response.json().data;",
+         "pm.collectionVariables.set('accessToken', d.access_token);",
+         "pm.collectionVariables.set('refreshToken', d.refresh_token);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Refresh token",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/refresh",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "refresh"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"refresh_token\": \"{{refreshToken}}\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) { pm.collectionVariables.set('accessToken', d.access_token); pm.collectionVariables.set('refreshToken', d.refresh_token); }"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Logout",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/logout",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "logout"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"refresh_token\": \"{{refreshToken}}\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Verify email",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/verify-email",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "verify-email"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"token\": \"<token from email>\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Resend verification",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/resend-verification",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "resend-verification"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"email\": \"{{userEmail}}\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Forgot password",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/forgot-password",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "forgot-password"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"email\": \"{{userEmail}}\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Reset password",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/auth/reset-password",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "auth",
+        "reset-password"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"token\": \"<token from email>\",\n  \"password\": \"<new-password>\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Users",
+   "item": [
+    {
+     "name": "Get me",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/users/me",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "users",
+        "me"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Update me",
+     "request": {
+      "method": "PATCH",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/users/me",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "users",
+        "me"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"first_name\": \"Ada\",\n  \"last_name\": \"Nwosu\",\n  \"phone\": \"+2348098765432\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "KYC",
+   "item": [
+    {
+     "name": "Status",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/status",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "status"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Verify NIN",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/nin",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "nin"
+       ]
+      },
+      "description": "Requires BYTID_API_KEY (sandbox uvk_test_\u2026 works free). Bytid sandbox record: Adaeze Okafor, dob 1990-01-15; numbers ending 00 are not_found, 99 simulate an outage. Grants tier 1.",
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"nin\": \"12345678901\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Verify BVN",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/bvn",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "bvn"
+       ]
+      },
+      "description": "Requires BYTID_API_KEY (sandbox uvk_test_\u2026 works free). Bytid sandbox record: Adaeze Okafor, dob 1990-01-15; numbers ending 00 are not_found, 99 simulate an outage. Grants tier 2.",
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"bvn\": \"12345678901\",\n  \"first_name\": \"Adaeze\",\n  \"last_name\": \"Okafor\",\n  \"dob\": \"1990-01-15\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Verify NIN (face match, liveness session)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/nin/face-match",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "nin",
+        "face-match"
+       ]
+      },
+      "description": "Requires a passed liveness session from POST /v1/kyc/liveness/sessions.",
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"nin\": \"12345678901\",\n  \"liveness_session_id\": \"5f1d9c2a-3b7e-4c0d-8a6f-2e9b1c4d7a30\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Verify BVN (face match, liveness session)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/bvn/face-match",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "bvn",
+        "face-match"
+       ]
+      },
+      "description": "BVN + passed liveness face match grants tier 3. Selfie-only grants tier 2.",
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"bvn\": \"12345678901\",\n  \"first_name\": \"Adaeze\",\n  \"last_name\": \"Okafor\",\n  \"dob\": \"1990-01-15\",\n  \"liveness_session_id\": \"5f1d9c2a-3b7e-4c0d-8a6f-2e9b1c4d7a30\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Create liveness session",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/liveness/sessions",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "liveness",
+        "sessions"
+       ]
+      },
+      "description": "Returns verification id (for GET/simulate), Bytid liveness_session_id, provider_reference and the hosted url to send the user to.",
+      "body": {
+       "mode": "raw",
+       "raw": "{}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Get liveness session",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/liveness/{{livenessVerificationId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "liveness",
+        "{{livenessVerificationId}}"
+       ]
+      },
+      "description": "Polls Bytid and reconciles the outcome."
+     }
+    },
+    {
+     "name": "Simulate liveness (sandbox only)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/kyc/liveness/{{livenessVerificationId}}/simulate",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "kyc",
+        "liveness",
+        "{{livenessVerificationId}}",
+        "simulate"
+       ]
+      },
+      "description": "Bytid sandbox-only test hook (uvk_test_ key required).",
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"outcome\": \"passed\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Wallets",
+   "item": [
+    {
+     "name": "List wallets",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/wallets",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "wallets"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const list = pm.response.json().data || [];",
+         "const c = list.find(w => w.type === 'collection'); if (c) pm.collectionVariables.set('walletId', c.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Get wallet",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/wallets/{{walletId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "wallets",
+        "{{walletId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Transactions",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/wallets/{{walletId}}/transactions?limit=50&offset=0",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "wallets",
+        "{{walletId}}",
+        "transactions?limit=50&offset=0"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Statement",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/wallets/{{walletId}}/statement?limit=50&offset=0",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "wallets",
+        "{{walletId}}",
+        "statement?limit=50&offset=0"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Receipt",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/wallets/{{walletId}}/receipts/{{entryId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "wallets",
+        "{{walletId}}",
+        "receipts",
+        "{{entryId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Beneficiaries",
+   "item": [
+    {
+     "name": "Bank directory",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/banks",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "banks"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Resolve account",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/beneficiaries/resolve",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "beneficiaries",
+        "resolve"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"account_number\": \"0123456789\",\n  \"bank_code\": \"058\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Create beneficiary",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/beneficiaries",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "beneficiaries"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"name\": \"Mother\",\n  \"bank_code\": \"058\",\n  \"bank_name\": \"GTBank\",\n  \"account_number\": \"0123456789\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) pm.collectionVariables.set('beneficiaryId', d.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "List beneficiaries",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/beneficiaries",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "beneficiaries"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Get beneficiary",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/beneficiaries/{{beneficiaryId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "beneficiaries",
+        "{{beneficiaryId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Update beneficiary",
+     "request": {
+      "method": "PATCH",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/beneficiaries/{{beneficiaryId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "beneficiaries",
+        "{{beneficiaryId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"name\": \"Mum\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Delete beneficiary",
+     "request": {
+      "method": "DELETE",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/beneficiaries/{{beneficiaryId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "beneficiaries",
+        "{{beneficiaryId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Split rules",
+   "item": [
+    {
+     "name": "Create fixed rule",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"name\": \"Mother\",\n  \"type\": \"fixed\",\n  \"amount_kobo\": 10000000,\n  \"beneficiary_id\": \"{{beneficiaryId}}\",\n  \"priority\": 20\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) pm.collectionVariables.set('ruleId', d.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Create percentage rule",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"name\": \"Invest\",\n  \"type\": \"percentage\",\n  \"percentage_bps\": 1000,\n  \"beneficiary_id\": \"{{beneficiaryId}}\",\n  \"priority\": 10\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Create savings rule",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"name\": \"Savings\",\n  \"type\": \"savings\",\n  \"percentage_bps\": 500,\n  \"priority\": 40\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "List rules",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Update rule",
+     "request": {
+      "method": "PATCH",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules/{{ruleId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules",
+        "{{ruleId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"name\": \"Mother (updated)\",\n  \"priority\": 25\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Activate rule",
+     "request": {
+      "method": "POST",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules/{{ruleId}}/activate",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules",
+        "{{ruleId}}",
+        "activate"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Deactivate rule",
+     "request": {
+      "method": "POST",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules/{{ruleId}}/deactivate",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules",
+        "{{ruleId}}",
+        "deactivate"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Delete rule",
+     "request": {
+      "method": "DELETE",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/split-rules/{{ruleId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "split-rules",
+        "{{ruleId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Split execution",
+   "item": [
+    {
+     "name": "Preview",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/splits/preview",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "splits",
+        "preview"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"amount_kobo\": 60000000\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Execute manual split",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       },
+       {
+        "key": "Idempotency-Key",
+        "value": "{{$guid}}",
+        "type": "text"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/splits/execute",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "splits",
+        "execute"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"amount_kobo\": 50000000,\n  \"salary_deposit_id\": \"{{salaryDepositId}}\",\n  \"payroll_source_id\": \"{{payrollSourceId}}\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) pm.collectionVariables.set('executionId', d.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "List executions",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/splits/executions",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "splits",
+        "executions"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Get execution",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/splits/executions/{{executionId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "splits",
+        "executions",
+        "{{executionId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Payouts",
+   "item": [
+    {
+     "name": "List payouts",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payouts",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payouts"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const list = pm.response.json().data || []; if (list.length) pm.collectionVariables.set('payoutId', list[0].id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Get payout",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payouts/{{payoutId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payouts",
+        "{{payoutId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Retry payout",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Idempotency-Key",
+        "value": "{{$guid}}",
+        "type": "text"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payouts/{{payoutId}}/retry",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payouts",
+        "{{payoutId}}",
+        "retry"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Schedules",
+   "item": [
+    {
+     "name": "Create schedule",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/schedules",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "schedules"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"frequency\": \"monthly\",\n  \"day_of_month\": 25,\n  \"amount_kobo\": 60000000\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) pm.collectionVariables.set('scheduleId', d.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "List schedules",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/schedules",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "schedules"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Update schedule",
+     "request": {
+      "method": "PATCH",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/schedules/{{scheduleId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "schedules",
+        "{{scheduleId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"frequency\": \"weekly\",\n  \"amount_kobo\": 10000000\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Delete schedule",
+     "request": {
+      "method": "DELETE",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/schedules/{{scheduleId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "schedules",
+        "{{scheduleId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Payments",
+   "item": [
+    {
+     "name": "Get collection account",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payments/virtual-account",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payments",
+        "virtual-account"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Provision collection account",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Idempotency-Key",
+        "value": "{{$guid}}",
+        "type": "text"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payments/virtual-account",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payments",
+        "virtual-account"
+       ]
+      },
+      "description": "Requires Paystack test-mode credentials.",
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "Webhooks",
+   "item": [
+    {
+     "name": "Paystack charge.success (simulated)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       },
+       {
+        "key": "X-Paystack-Signature",
+        "value": "{{paystackSignature}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/webhooks/paystack",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "webhooks",
+        "paystack"
+       ]
+      },
+      "description": "Set paystackSecret to your test secret key. The pre-request script signs the raw body with HMAC-SHA512.",
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"event\": \"charge.success\",\n  \"data\": {\n    \"id\": 12345,\n    \"reference\": \"demo_ref_1\",\n    \"amount\": 60000000,\n    \"status\": \"success\",\n    \"paid_at\": \"2026-01-01T09:00:00Z\",\n    \"customer\": {\n      \"email\": \"{{userEmail}}\"\n    }\n  }\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "prerequest",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const secret = pm.collectionVariables.get('paystackSecret');",
+         "const sig = CryptoJS.HmacSHA512(pm.request.body.raw, secret).toString();",
+         "pm.collectionVariables.set('paystackSignature', sig);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Bytid liveness webhook",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       },
+       {
+        "key": "Bytid-Signature",
+        "value": "{{bytidSignature}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/webhooks/bytid",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "webhooks",
+        "bytid"
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"id\": \"evt_liveness_1\",\n  \"type\": \"liveness.completed\",\n  \"created_at\": \"2026-09-27T10:00:02.000Z\",\n  \"environment\": \"test\",\n  \"data\": {\n    \"id\": \"5f1d9c2a-3b7e-4c0d-8a6f-2e9b1c4d7a30\",\n    \"reference\": \"paysplit-REPLACE-WITH-CREATE-RESPONSE-PROVIDER_REFERENCE\",\n    \"status\": \"passed\"\n  }\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "prerequest",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const secret = pm.collectionVariables.get('bytidWebhookSecret');",
+         "const ts = Math.floor(Date.now()/1000).toString();",
+         "const sig = CryptoJS.HmacSHA256(ts + '.' + pm.request.body.raw, secret).toString();",
+         "pm.collectionVariables.set('bytidSignature', 't=' + ts + ',v1=' + sig);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Monnify webhook (simulated)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Monnify-Signature",
+        "value": "{{monnifySignature}}"
+       },
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/webhooks/monnify",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Signed Monnify event. Sandbox deliveries are unsigned unless MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS=true."
+     }
+    }
+   ]
+  },
+  {
+   "name": "Admin",
+   "item": [
+    {
+     "name": "Ledger reconciliation",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/ledger/reconciliation",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "admin",
+        "ledger",
+        "reconciliation"
+       ]
+      },
+      "description": "Requires a user with the admin role.",
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Provider status",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/providers",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Provider health, circuit breakers and metrics (admin only)."
+     }
+    },
+    {
+     "name": "Dead-letter jobs",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/jobs",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Inspect dead-letter jobs (admin only)."
+     }
+    },
+    {
+     "name": "Requeue dead job",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/jobs/{{jobId}}/requeue",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Requeue a dead-letter job; the action is audited."
+     }
+    },
+    {
+     "name": "Webhook events",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/webhooks",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Inspect stored webhook events."
+     }
+    },
+    {
+     "name": "Replay webhook",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/webhooks/{{webhookEventId}}/replay",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Replay a non-processed webhook event."
+     }
+    },
+    {
+     "name": "Financial discrepancies",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/discrepancies",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Review financial discrepancies."
+     }
+    },
+    {
+     "name": "Resolve discrepancy",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/discrepancies/{{discrepancyId}}/resolve",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Record a review decision (never edits the ledger)."
+     }
+    },
+    {
+     "name": "Routing status (Phase 6)",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/status",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Provider eligibility, verification, health, circuit and funding status. Never exposes credentials."
+     }
+    },
+    {
+     "name": "Routing decisions",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/decisions?limit=100",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Immutable routing audit trail. Optional: ?intent_id=<uuid>."
+     }
+    },
+    {
+     "name": "Routing failovers",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/failovers?limit=100",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Decisions where safe automatic failover selected another provider."
+     }
+    },
+    {
+     "name": "Routing queued payouts",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/queued-payouts?limit=100",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Nonterminal payment intents awaiting routing/submission/reconciliation."
+     }
+    },
+    {
+     "name": "Routing unresolved outcomes",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/unresolved",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Counts of unknown outcomes and open discrepancies. No force-settle endpoint exists by design."
+     }
+    },
+    {
+     "name": "Disable provider routing",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       },
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/providers/monnify/disable",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Temporarily disables monnify for future routing decisions on unsubmitted intents. Existing submitted attempts are never moved.",
+      "body": {
+       "mode": "raw",
+       "raw": "{\"reason\":\"operational freeze\"}"
+      }
+     }
+    },
+    {
+     "name": "Enable provider routing",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       },
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/providers/monnify/enable",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Clears only the admin-disable flag; does not verify, fund or enable transfers.",
+      "body": {
+       "mode": "raw",
+       "raw": "{}"
+      }
+     }
+    },
+    {
+     "name": "Verify provider",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       },
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/providers/monnify/verify",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Records scoped verification EVIDENCE (environment+capability+method+result+evidence_ref). A bare {\"verified\":true} is rejected 400. All other eligibility gates still apply.",
+      "body": {
+       "mode": "raw",
+       "raw": "{\"environment\":\"sandbox\",\"capability\":\"transfer_initiation\",\"method\":\"sandbox_disbursement_test\",\"result\":\"passed\",\"evidence_ref\":\"REPLACE_WITH_EVIDENCE_REFERENCE\"}"
+      }
+     }
+    },
+    {
+     "name": "Record funding snapshot",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       },
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/routing/funding-snapshots",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "description": "Admin only. Records an authoritative provider-observed balance (from provider dashboard/reconciliation). Never invent balances; snapshots expire by freshness TTL.",
+      "body": {
+       "mode": "raw",
+       "raw": "{\"provider\":\"monnify\",\"currency\":\"NGN\",\"available_kobo\":0,\"fee_kobo\":0}"
+      }
+     }
+    },
+    {
+     "name": "Admin health snapshot",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/health",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      }
+     },
+     "description": "Admin only. DB/pool/migrations, queue depths, provider health + breakers, intents, webhooks, reconciliation, discrepancies, funding freshness, alert counts."
+    },
+    {
+     "name": "List operational alerts",
+     "request": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/alerts?status=open",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      }
+     },
+     "description": "Admin only. Deduplicated operational alerts."
+    },
+    {
+     "name": "Resolve operational alert",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Authorization",
+        "value": "Bearer {{accessToken}}"
+       },
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/alerts/{id}/resolve",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": []
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{}"
+      }
+     },
+     "description": "Admin only. Marks alert resolved (replace {id})."
+    }
+   ]
+  },
+  {
+   "name": "Salary Identification",
+   "item": [
+    {
+     "name": "List payroll sources",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payroll-sources",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payroll-sources"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Create payroll source",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payroll-sources",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payroll-sources"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"provider\": \"paystack\",\n  \"sender_account_number\": \"<employer-account-number>\",\n  \"sender_bank\": \"058\",\n  \"display_name\": \"Employer payroll\",\n  \"narration_pattern\": \"salary\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) pm.collectionVariables.set('payrollSourceId', d.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Update payroll source",
+     "request": {
+      "method": "PATCH",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payroll-sources/{{payrollSourceId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payroll-sources",
+        "{{payrollSourceId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"narration_pattern\": \"salary\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Deactivate payroll source",
+     "request": {
+      "method": "DELETE",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/payroll-sources/{{payrollSourceId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "payroll-sources",
+        "{{payrollSourceId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "List salary deposits",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/salary-deposits",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "salary-deposits"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+    {
+     "name": "Get salary deposit",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/salary-deposits/{{salaryDepositId}}",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "salary-deposits",
+        "{{salaryDepositId}}"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     },
+     "event": [
+      {
+       "listen": "test",
+       "script": {
+        "type": "text/javascript",
+        "exec": [
+         "const d = pm.response.json().data; if (d) pm.collectionVariables.set('salaryDepositId', d.id);"
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "name": "Confirm salary (owner)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/salary-deposits/{{salaryDepositId}}/confirm-salary",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "salary-deposits",
+        "{{salaryDepositId}}",
+        "confirm-salary"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{\n  \"create_payroll_source\": true,\n  \"display_name\": \"Employer payroll\",\n  \"narration_pattern\": \"salary\"\n}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Confirm non-salary (owner)",
+     "request": {
+      "method": "POST",
+      "header": [
+       {
+        "key": "Content-Type",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{baseUrl}}/v1/salary-deposits/{{salaryDepositId}}/confirm-non-salary",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "salary-deposits",
+        "{{salaryDepositId}}",
+        "confirm-non-salary"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      },
+      "body": {
+       "mode": "raw",
+       "raw": "{}",
+       "options": {
+        "raw": {
+         "language": "json"
+        }
+       }
+      }
+     }
+    },
+    {
+     "name": "Admin salary status",
+     "request": {
+      "method": "GET",
+      "header": [],
+      "url": {
+       "raw": "{{baseUrl}}/v1/admin/salary-identification/status",
+       "host": [
+        "{{baseUrl}}"
+       ],
+       "path": [
+        "v1",
+        "admin",
+        "salary-identification",
+        "status"
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{accessToken}}",
+         "type": "string"
+        }
+       ]
+      }
+     }
+    },
+     {
+      "name": "Admin set distribution suspension",
+      "request": {
+       "method": "PUT",
+       "header": [
+        {
+         "key": "Content-Type",
+         "value": "application/json"
+        }
+       ],
+       "body": {
+        "mode": "raw",
+        "raw": "{\"suspended\": true, \"reason\": \"operator hold\"}",
+        "options": {
+         "raw": {
+          "language": "json"
+         }
+        }
+       },
+       "url": {
+        "raw": "{{baseUrl}}/v1/admin/salary-identification/suspension",
+        "host": [
+         "{{baseUrl}}"
+        ],
+        "path": [
+         "v1",
+         "admin",
+         "salary-identification",
+         "suspension"
+        ]
+       },
+       "auth": {
+        "type": "bearer",
+        "bearer": [
+         {
+          "key": "token",
+          "value": "{{accessToken}}",
+          "type": "string"
+         }
+        ]
+       }
+      }
+     }
+   ]
+  }
+ ]
+}
