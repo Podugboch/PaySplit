@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -298,7 +299,12 @@ func TestPhase7BackupRestoreIsolated(t *testing.T) {
 	cachePath := filepath.Join(root, "cache")
 	startPG := func(name string) (dsn string, stop func()) {
 		port := freePortForTest(t)
+		// Pin the embedded server to PG16: GitHub's ubuntu runners ship
+		// pg_dump/psql 16, and pg_dump refuses servers newer than itself
+		// ("server version mismatch"). A PG16 server also dumps cleanly
+		// with newer clients, so this direction is safe everywhere.
 		cfg := embeddedpostgres.DefaultConfig().
+			Version(embeddedpostgres.V16).
 			Port(uint32(port)).
 			Database("postgres").
 			Username("postgres").
@@ -370,11 +376,15 @@ func TestPhase7BackupRestoreIsolated(t *testing.T) {
 	pgDump := findBin("pg_dump")
 	psql := findBin("psql")
 	dumpFile := filepath.Join(root, "backup.sql")
+	// Parse the DSN properly: embedded-postgres returns a
+	// "postgresql://" URL, so trimming a "postgres://" prefix silently
+	// failed and produced host="postgresql" (the CI pg_dump DNS error).
 	hostPortOf := func(dsn string) (string, string) {
-		hp := strings.TrimPrefix(dsn, "postgres://postgres:postgres@")
-		hp = strings.Split(hp, "/")[0]
-		h, pt, _ := strings.Cut(hp, ":")
-		return h, pt
+		u, err := url.Parse(dsn)
+		if err != nil {
+			return "", ""
+		}
+		return u.Hostname(), u.Port()
 	}
 	var pool2 *database.DB
 	var dsn2 string
