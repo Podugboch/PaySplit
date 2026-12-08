@@ -1,0 +1,120 @@
+name: "🐞 Bug report"
+description: Report a defect in the PaySplit API, worker, or documentation
+title: "bug: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## ⚠️ Before you write anything sensitive
+
+        **Never paste credentials, API keys, JWT/refresh tokens, passwords,
+        BVN/NIN, bank details, customer information, or exploit details
+        into a public issue.** Remove/redact them from logs and payloads
+        first. If this is a security vulnerability (auth bypass, ledger
+        manipulation, webhook forgery, data exposure), **do not report it
+        here** — follow the private process in
+        [SECURITY.md](https://github.com/Podugboch/PaySplit/blob/main/SECURITY.md).
+
+  - type: textarea
+    id: bug-description
+    attributes:
+      label: Bug description
+      description: What is broken, in one or two sentences?
+      placeholder: e.g. "POST /v1/splits/{id}/execute returns 500 the second time the same Idempotency-Key is sent"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Exact steps, including the endpoint/method and a sanitized request shape (no real tokens or personal data).
+      placeholder: |
+        1. Register a test user locally (docker compose up)
+        2. Log in and create a split rule
+        3. POST ... with header Idempotency-Key: <redacted>
+        4. Repeat the same request
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected-behaviour
+    attributes:
+      label: Expected behaviour
+      description: What should have happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual-behaviour
+    attributes:
+      label: Actual behaviour
+      description: What happened instead? Include the HTTP status and the error code from the error envelope, if any.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: affected-component
+    attributes:
+      label: Affected component
+      options:
+        - API — auth/users (`cmd/api`, `internal/auth`, `internal/user`)
+        - API — wallets/ledger (`internal/wallet`, `internal/ledger`)
+        - API — splits/payouts/salary identification (`internal/split`, `internal/payout`, `internal/salaryid`)
+        - API — KYC (`internal/kyc`)
+        - API — payments/webhooks (`internal/payment`, `internal/webhook`)
+        - Worker/jobs/scheduler (`cmd/worker`, `internal/worker`, `internal/scheduler`)
+        - Email/notifications (`internal/notification`)
+        - Configuration/deployment (`internal/config`, `render.yaml`, Docker)
+        - Documentation/OpenAPI/Postman (`docs/`, `postman/`, README)
+        - CI/tests (`tests/`, `internal/testsupport`, `.github/workflows`)
+        - Other (explain in the description)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Severity
+      description: Pick the closest match. Suspected security/financial-integrity impact means "critical" — and a private security report instead of this form.
+      options:
+        - critical — data loss, money movement error, security impact
+        - high — core flow broken (register/login/payment)
+        - medium — feature broken with a workaround
+        - low — cosmetic, docs, or minor inconvenience
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment details
+      description: OS, Go version (`go version`), Docker version (if used), PostgreSQL version, and whether this is local Compose, native Go, or the public deployment.
+      placeholder: "macOS 15, go1.26.11, Docker 28, local Compose, PostgreSQL 16"
+
+  - type: textarea
+    id: sanitized-logs
+    attributes:
+      label: Sanitized logs
+      description: Relevant log excerpts or error responses with all secrets, tokens, emails, account numbers, and BVN/NIN removed. Redact first, paste second.
+      render: text
+
+  - type: dropdown
+    id: reproducibility
+    attributes:
+      label: Reproducibility
+      options:
+        - always — reproduces every time
+        - sometimes — intermittent, depends on timing/state
+        - once — happened once, not reproduced since
+        - not sure — insufficient information
+    validations:
+      required: true
+
+  - type: textarea
+    id: test-results
+    attributes:
+      label: Relevant test results
+      description: Output of the tests you ran, e.g. `go test ./... -count=1` or a focused `-run` invocation, with failures highlighted. Paste the summary, not secrets.
+      placeholder: "go test ./internal/auth/ -count=1 → ok; go test ./tests/ -run TestX → FAIL (details above)"

@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security policy & private reporting
+    url: https://github.com/Podugboch/PaySplit/security
+    about: Private vulnerability reporting is enabled — use "Report a vulnerability" on this page. Read SECURITY.md first, and never report vulnerabilities in a public issue. Do not post credentials, tokens, BVN/NIN, or customer data publicly.
