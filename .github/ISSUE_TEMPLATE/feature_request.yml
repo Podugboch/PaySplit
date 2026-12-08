@@ -1,0 +1,80 @@
+name: "✨ Feature request"
+description: Propose a new capability or improvement for PaySplit
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for proposing an improvement. Please keep secrets, tokens,
+        BVN/NIN, bank details, and customer information out of this form.
+        Security vulnerabilities belong in the private process in
+        [SECURITY.md](https://github.com/Podugboch/PaySplit/blob/main/SECURITY.md),
+        not in a public feature request.
+
+  - type: textarea
+    id: problem-statement
+    attributes:
+      label: Problem statement
+      description: What problem does this solve, and for whom? What is painful or impossible today?
+      placeholder: e.g. "Users cannot see why a deposit is awaiting confirmation without querying support…"
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behaviour you want, including the API surface if relevant (endpoints, fields, error cases).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternative-approaches
+    attributes:
+      label: Alternative approaches considered
+      description: Other ways to solve this problem and why you prefer (or don't prefer) them.
+
+  - type: dropdown
+    id: affected-components
+    attributes:
+      label: Affected components
+      description: Select all that apply.
+      multiple: true
+      options:
+        - API — auth/users (`cmd/api`, `internal/auth`, `internal/user`)
+        - API — wallets/ledger (`internal/wallet`, `internal/ledger`)
+        - API — splits/payouts/salary identification (`internal/split`, `internal/payout`, `internal/salaryid`)
+        - API — KYC (`internal/kyc`)
+        - API — payments/webhooks (`internal/payment`, `internal/webhook`)
+        - Worker/jobs/scheduler (`cmd/worker`, `internal/worker`, `internal/scheduler`)
+        - Email/notifications (`internal/notification`)
+        - Configuration/deployment (`internal/config`, `render.yaml`, Docker)
+        - Documentation/OpenAPI/Postman (`docs/`, `postman/`, README)
+        - CI/tests (`tests/`, `internal/testsupport`, `.github/workflows`)
+    validations:
+      required: true
+
+  - type: textarea
+    id: financial-security-implications
+    attributes:
+      label: Financial and security implications
+      description: |
+        How could this affect money movement, the ledger, idempotency,
+        authentication/authorization, KYC/PII handling, or webhook trust?
+        State "none identified" only if you have genuinely considered each
+        area. (See docs/SECURITY_AND_FINANCIAL_SAFETY.md.)
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: Acceptance criteria
+      description: Testable conditions that would let a reviewer mark this done. Include negative cases (wrong owner, duplicate request, insufficient KYC tier) where relevant.
+      placeholder: |
+        - [ ] Given …, when …, then …
+        - [ ] OpenAPI docs/openapi.yaml updated in the same PR
+        - [ ] Regression tests cover …
+    validations:
+      required: true
