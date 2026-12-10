@@ -150,9 +150,9 @@ jobs:
       # builder-stage-only packages track the pinned alpine base.
       - name: Dockerfile lint (hadolint v2.16.1, pinned, checksum-verified)
         run: |
-          curl -sL -o hadolint "https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64"
-          curl -sL -o hadolint_checksums.sha256 "https://github.com/hadolint/hadolint/releases/download/v2.16.1/checksums.sha256"
-          grep hadolint-linux-x86_64 hadolint_checksums.sha256 | sha256sum -c -
+          curl --fail --silent --show-error --location --retry 3 -o hadolint "https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64"
+          curl --fail --silent --show-error --location --retry 3 -o hadolint_checksums.sha256 "https://github.com/hadolint/hadolint/releases/download/v2.16.1/checksums.sha256"
+          grep hadolint-linux-x86_64 hadolint_checksums.sha256 | sed -E 's/[[:space:]]+\*?hadolint-linux-x86_64$/  hadolint/' | sha256sum -c -
           chmod +x hadolint
           ./hadolint -t warning --ignore DL3018 Dockerfile
 
