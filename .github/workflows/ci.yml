@@ -51,6 +51,23 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Provision pinned embedded PostgreSQL test archive
+        run: |
+          set -euo pipefail
+          version=18.3.0
+          artifact=embedded-postgres-binaries-linux-amd64
+          archive="$artifact-$version.txz"
+          base="https://repo.maven.apache.org/maven2/io/zonky/test/postgres/$artifact/$version"
+          cache="$HOME/work/.pgbin/cache"
+          mkdir -p "$cache"
+          curl --fail --silent --show-error --location --retry 3 "$base/$artifact-$version.jar" -o "$RUNNER_TEMP/postgres.jar"
+          curl --fail --silent --show-error --location --retry 3 "$base/$artifact-$version.jar.sha1" -o "$RUNNER_TEMP/postgres.sha1"
+          checksum=$(awk '{print $1}' "$RUNNER_TEMP/postgres.sha1")
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/postgres.jar" | sha1sum -c -
+          unzip -p "$RUNNER_TEMP/postgres.jar" postgres-linux-x86_64.txz > "$cache/$archive.tmp"
+          tar -tJf "$cache/$archive.tmp" > /dev/null
+          mv "$cache/$archive.tmp" "$cache/$archive"
+
       - name: Unit and integration tests (isolated embedded PostgreSQL)
         run: go test ./... -count=1 -timeout 15m
 
