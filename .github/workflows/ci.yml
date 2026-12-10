@@ -68,6 +68,29 @@ jobs:
           tar -tJf "$cache/$archive.tmp" > /dev/null
           mv "$cache/$archive.tmp" "$cache/$archive"
 
+      - name: Provision isolated PostgreSQL 18.3 test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=embedded-postgres-binaries-linux-amd64-18.3.0
+          url="https://repo.maven.apache.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.3.0/${archive}.jar"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location --retry 3 "$url" -o "$tmp/postgres.jar"
+          curl --fail --silent --show-error --location --retry 3 "$url.sha256" -o "$tmp/postgres.sha256"
+          digest=$(tr -d '[:space:]' < "$tmp/postgres.sha256")
+          [[ "$digest" =~ ^[0-9a-fA-F]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$tmp/postgres.jar" | sha256sum -c -
+          mkdir -p "$HOME/work/.pgbin/cache"
+          unzip -p "$tmp/postgres.jar" '*.txz' > "$tmp/postgres.txz"
+          test -s "$tmp/postgres.txz"
+          mv "$tmp/postgres.txz" "$HOME/work/.pgbin/cache/$archive.txz"
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+          /usr/lib/postgresql/18/bin/pg_dump --version
+          /usr/lib/postgresql/18/bin/psql --version
+
       - name: Unit and integration tests (isolated embedded PostgreSQL)
         run: go test ./... -count=1 -timeout 15m
 
