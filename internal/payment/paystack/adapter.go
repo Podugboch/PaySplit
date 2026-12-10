@@ -2,9 +2,13 @@ package paystack
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha512"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +22,37 @@ const ProviderName = "paystack"
 // interfaces. All Paystack-specific payloads stay inside this package.
 type Adapter struct {
 	client *Client
+	// webhookSecrets are whsec_ signing secrets for the new
+	// Paystack-Signature scheme (current first, previous second
+	// during rotation overlap). Empty = new scheme not configured;
+	// only the legacy header is then accepted.
+	webhookSecrets []string
+	signingMode    string // legacy|dual|modern (default dual)
+}
+
+// SetSigningMode configures accepted Paystack signature schemes:
+// "legacy" (x-paystack-signature only), "modern"
+// (Paystack-Signature whsec_ only — valid legacy signatures are
+// rejected), or "dual" (new header preferred when present, legacy
+// only when absent). Empty defaults to dual.
+func (a *Adapter) SetSigningMode(mode string) {
+	switch mode {
+	case "legacy", "modern", "dual":
+		a.signingMode = mode
+	default:
+		a.signingMode = "dual"
+	}
+}
+
+// SetWebhookSecrets configures whsec_ signing secrets (current,
+// previous) for the new Paystack-Signature scheme.
+func (a *Adapter) SetWebhookSecrets(secrets ...string) {
+	a.webhookSecrets = nil
+	for _, s := range secrets {
+		if strings.HasPrefix(s, "whsec_") {
+			a.webhookSecrets = append(a.webhookSecrets, s)
+		}
+	}
 }
 
 // NewAdapter wraps a Paystack client.
@@ -219,13 +254,131 @@ func toDepositRecord(t *Transaction) gateway.DepositRecord {
 	return d
 }
 
-// VerifyWebhook implements gateway.WebhookVerifier.
+// WebhookTolerance is the documented replay window for the new
+// Paystack-Signature scheme (official docs, 2026-12).
+const WebhookTolerance = 300 * time.Second
+
+// VerifyWebhook implements gateway.WebhookVerifier. Scheme selection
+// is explicit and downgrade-proof: when the new Paystack-Signature
+// header is present it MUST verify under a configured whsec_ secret
+// (any v1, current or previous, within tolerance); the legacy
+// x-paystack-signature is consulted only when the new header is
+// absent. Duplicate single-value headers are rejected.
 func (a *Adapter) VerifyWebhook(body []byte, headers http.Header) bool {
-	secret := a.client.secretKey
-	if s := headers.Get("X-Paystack-Signature"); s != "" {
-		return VerifyWebhookSignature(body, s, secret)
+	_, ok := a.VerifyWebhookWithKid(body, headers)
+	return ok
+}
+
+// VerifyWebhookWithKid additionally returns the matched key id
+// ("whk_…" for the new scheme, "legacy" for the old header) for
+// audit-safe recording. Signature values themselves are never returned.
+func (a *Adapter) VerifyWebhookWithKid(body []byte, headers http.Header) (string, bool) {
+	if len(headers.Values("Paystack-Signature")) > 1 || len(headers.Values("X-Paystack-Signature")) > 1 {
+		return "", false
 	}
-	return false
+	mode := a.signingMode
+	if mode == "" {
+		mode = "dual"
+	}
+	if hdr := headers.Get("Paystack-Signature"); hdr != "" {
+		if mode == "legacy" {
+			// Legacy-only policy: the modern header is not an accepted
+			// scheme. A request carrying only the modern header has no
+			// legacy signature and is rejected below; a request with
+			// both still verifies via the legacy header only.
+			if headers.Get("X-Paystack-Signature") == "" {
+				return "", false
+			}
+		} else {
+			if len(a.webhookSecrets) == 0 {
+				return "", false // new header present but no whsec configured: fail closed, no downgrade
+			}
+			return verifyNewHeader(body, hdr, a.webhookSecrets, time.Now())
+		}
+	}
+	if mode == "modern" {
+		return "", false // modern-only policy: legacy-only requests are rejected even if valid
+	}
+	if s := headers.Get("X-Paystack-Signature"); s != "" {
+		if !validHex128(s) {
+			return "", false
+		}
+		if VerifyWebhookSignature(body, s, a.client.secretKey) {
+			return "legacy", true
+		}
+		return "", false
+	}
+	return "", false
+}
+
+func validHex128(s string) bool {
+	if len(s) != 128 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// verifyNewHeader implements the official Paystack-Signature scheme:
+// header "t=<unix>,v1=<kid>:<hex128>[,v1=…]"; MAC is HMAC-SHA512 over
+// "<t>.<rawBody>" keyed with the whole whsec_ secret; |now−t| ≤ 300s;
+// any v1 matching any configured secret authenticates.
+func verifyNewHeader(body []byte, header string, secrets []string, now time.Time) (string, bool) {
+	var tUnix int64 = -1
+	var sigs []string
+	kids := map[string]string{}
+	for _, part := range strings.Split(header, ",") {
+		k, v, found := strings.Cut(part, "=")
+		if !found {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		switch k {
+		case "t":
+			if tUnix >= 0 {
+				return "", false // duplicate t
+			}
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil || n <= 0 {
+				return "", false
+			}
+			tUnix = n
+		case "v1":
+			kid, sig, hasSep := strings.Cut(v, ":")
+			if !hasSep || !validHex128(sig) {
+				continue
+			}
+			sigs = append(sigs, strings.ToLower(sig))
+			kids[strings.ToLower(sig)] = kid
+		default:
+			// Unknown fields are ignored per official docs.
+		}
+	}
+	if tUnix < 0 || len(sigs) == 0 {
+		return "", false
+	}
+	diff := now.Sub(time.Unix(tUnix, 0))
+	if diff > WebhookTolerance || diff < -WebhookTolerance {
+		return "", false
+	}
+	msg := strconv.FormatInt(tUnix, 10) + "."
+	for _, secret := range secrets {
+		mac := hmac.New(sha512.New, []byte(secret))
+		mac.Write([]byte(msg))
+		mac.Write(body)
+		expected := hex.EncodeToString(mac.Sum(nil))
+		for _, sig := range sigs {
+			if hmac.Equal([]byte(sig), []byte(expected)) {
+				return kids[sig], true
+			}
+		}
+	}
+	return "", false
 }
 
 // NormalizeWebhook implements gateway.WebhookNormalizer.

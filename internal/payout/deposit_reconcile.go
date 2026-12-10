@@ -20,6 +20,15 @@ const DepositCursor = "paystack_deposits"
 // dedicated virtual account payments.
 const dedicatedNUBAN = "dedicated_nuban"
 
+// RawEventRetention mirrors the webhook raw-payload retention default.
+const RawEventRetention = 30 * 24 * time.Hour
+
+// PurgeExpiredRawEvents wipes deposit raw_event projections past retention
+// (pending-evidence deposits are excluded by the repository query).
+func (s *Service) PurgeExpiredRawEvents(ctx context.Context) (int64, error) {
+	return s.repo.PurgeExpiredRawEvents(ctx, s.db.Pool, time.Now().Add(-RawEventRetention))
+}
+
 // ReconcileDeposits discovers successful collections in the window after the
 // persisted cursor, verifies each one, and credits only transactions that are
 // authoritatively attributed to a PaySplit salary collection account. The

@@ -25,6 +25,9 @@ go.work.sum
 .env.*
 !.env.example
 
+# Database backups (plaintext or encrypted) must never enter git history.
+/backups/
+
 # Editor / IDE
 .idea/
 .vscode/

@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"net/http"
 	"testing"
 
@@ -109,7 +108,7 @@ func TestSalaryIdOps_PeriodicReversalVerification(t *testing.T) {
 	h.paystack.transactions["ops_rev_ref"]["status"] = "reversed"
 	h.paystack.mu.Unlock()
 
-	checked, reversed, err := h.app.Payout.VerifyDepositReversals(context.Background(), 10)
+	checked, reversed, err := h.app.Payout.VerifyDepositReversals(h.ctx, 10)
 	if err != nil {
 		t.Fatalf("verify reversals: %v", err)
 	}
@@ -127,7 +126,7 @@ func TestSalaryIdOps_PeriodicReversalVerification(t *testing.T) {
 		t.Fatalf("classification=%s, want held_reversed", cls)
 	}
 	// Second pass: already reversed, no double debit.
-	if _, reversed2, err := h.app.Payout.VerifyDepositReversals(context.Background(), 10); err != nil || reversed2 != 0 {
+	if _, reversed2, err := h.app.Payout.VerifyDepositReversals(h.ctx, 10); err != nil || reversed2 != 0 {
 		t.Fatalf("second pass reversed=%d err=%v, want 0/nil", reversed2, err)
 	}
 	h.reconcileOK(t, userID)

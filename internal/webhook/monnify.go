@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -23,16 +24,20 @@ const JobProcessMonnifyWebhook = "process_monnify_webhook"
 
 // MonnifyService ingests and processes Monnify webhooks durably.
 type MonnifyService struct {
-	db           *database.DB
-	repo         *Repository
-	queue        *worker.Queue
-	verifier     gateway.WebhookVerifier
-	normalizer   gateway.WebhookNormalizer
-	payout       *payout.Service
-	transactions gateway.TransactionService
-	maxAttempts  int
-	log          *slog.Logger
+	db              *database.DB
+	repo            *Repository
+	queue           *worker.Queue
+	verifier        gateway.WebhookVerifier
+	normalizer      gateway.WebhookNormalizer
+	payout          *payout.Service
+	transactions    gateway.TransactionService
+	maxAttempts     int
+	requireVerifier bool
+	log             *slog.Logger
 }
+
+// SetRequireTransactionVerifier mirrors the Paystack service (Phase 18 §3.2).
+func (s *MonnifyService) SetRequireTransactionVerifier(v bool) { s.requireVerifier = v }
 
 // NewMonnifyService wires Monnify webhook processing.
 func NewMonnifyService(db *database.DB, repo *Repository, queue *worker.Queue,
@@ -46,6 +51,7 @@ func NewMonnifyService(db *database.DB, repo *Repository, queue *worker.Queue,
 // transaction. It returns only after commit, so Monnify can retry failures.
 func (s *MonnifyService) Handle(ctx context.Context, body []byte, signature string) error {
 	if s.verifier == nil || !s.verifier.VerifyWebhook(body, http.Header{"Monnify-Signature": []string{signature}}) {
+		auditSignatureRejection(ctx, s.db, "monnify")
 		return ErrInvalidSignature
 	}
 	ev, err := s.normalizer.NormalizeWebhook(body)
@@ -55,16 +61,32 @@ func (s *MonnifyService) Handle(ctx context.Context, body []byte, signature stri
 	sum := sha256.Sum256(body)
 	hash := hex.EncodeToString(sum[:])
 	return s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		id, inserted, err := s.repo.Record(ctx, tx, "monnify", ev.EventID, ev.RawType, hash, body)
-		if err != nil || !inserted {
+		id, inserted, conflict, isNewConflict, existingHash, err := s.repo.Record(ctx, tx, "monnify", ev.EventID, ev.RawType, hash, body, "")
+		if err != nil {
 			return err
+		}
+		if conflict {
+			if isNewConflict {
+				return recordWebhookConflict(ctx, tx, "monnify", ev.EventID, existingHash, hash)
+			}
+			return nil
+		}
+		if !inserted {
+			return auditWebhookTx(ctx, tx, "webhook.duplicate", "webhook_event", id.String(), "exact_duplicate", map[string]any{
+				"provider": "monnify", "event_id": ev.EventID, "event_type": ev.RawType,
+			})
 		}
 		jobID, err := s.queue.EnqueueReturningID(ctx, tx, JobProcessMonnifyWebhook,
 			map[string]string{"event_id": id.String()}, time.Now())
 		if err != nil {
 			return err
 		}
-		return s.repo.SetJob(ctx, tx, id, jobID)
+		if err := s.repo.SetJob(ctx, tx, id, jobID); err != nil {
+			return err
+		}
+		return auditWebhookTx(ctx, tx, "webhook.accepted", "webhook_event", id.String(), "accepted", map[string]any{
+			"provider": "monnify", "event_id": ev.EventID, "event_type": ev.RawType,
+		})
 	})
 }
 
@@ -80,6 +102,12 @@ func (s *MonnifyService) ProcessEvent(ctx context.Context, eventID uuid.UUID) er
 	if status == "processed" {
 		return nil
 	}
+	if conflict, cerr := s.repo.HasConflict(ctx, s.db.Pool, eventID); cerr != nil {
+		return cerr
+	} else if conflict {
+		_ = s.repo.Mark(ctx, s.db.Pool, eventID, "failed", "conflicting payload quarantined")
+		return nil
+	}
 	if attempts >= s.maxAttempts {
 		return s.repo.Mark(ctx, s.db.Pool, eventID, "failed", "webhook attempt cap reached")
 	}
@@ -88,6 +116,7 @@ func (s *MonnifyService) ProcessEvent(ctx context.Context, eventID uuid.UUID) er
 		_ = s.repo.Mark(ctx, s.db.Pool, eventID, "failed", "invalid stored payload")
 		return ErrInvalidPayload
 	}
+	ctx = payout.WithSourceWebhookEvent(ctx, eventID)
 	switch ev.EventType {
 	case "deposit.success":
 		err = s.handleDeposit(ctx, ev, payload)
@@ -115,6 +144,9 @@ func (s *MonnifyService) ProcessEvent(ctx context.Context, eventID uuid.UUID) er
 // attribution and a matching verified transaction.
 func (s *MonnifyService) handleDeposit(ctx context.Context, ev *gateway.NormalizedEvent, raw []byte) error {
 	if s.transactions == nil {
+		if s.requireVerifier {
+			return errors.New("webhook: transaction verifier required in production; deferring credit")
+		}
 		s.payout.RecordDiscrepancy(ctx, "missing_attribution", "transaction", ev.Reference,
 			ev.Reference, "high", "no transaction verifier configured")
 		return nil
@@ -180,5 +212,5 @@ func (s *MonnifyService) handleDeposit(ctx context.Context, ev *gateway.Normaliz
 // handleTransfer verifies the transfer with Monnify before applying anything.
 // Ownership is enforced: only attempts created with Monnify are touched.
 func (s *MonnifyService) handleTransfer(ctx context.Context, ev *gateway.NormalizedEvent, status string) error {
-	return s.payout.HandleTransferEventForProvider(ctx, "monnify", ev.Reference, status, ev.Reason)
+	return s.payout.HandleTransferEventChecked(ctx, "monnify", ev.Reference, status, ev.Reason, ev.AmountKobo, ev.AmountKobo != 0)
 }

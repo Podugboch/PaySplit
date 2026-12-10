@@ -34,6 +34,16 @@ func (s *Service) HandleVerifiedDepositReversal(ctx context.Context, depositID u
 		return ErrInvalidReversalAmount
 	}
 	return s.db.RetryTx(ctx, pgx.TxOptions{}, 3, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "deposit", depositID); err != nil {
+			return err
+		}
+		// Final acceptance §D: a verified deposit reversal debits the
+		// wallet/provenance — a financial mutation held during quarantine
+		// (caller records/keeps the evidence; the pass re-runs after
+		// clearance). Unverified evidence still only records incidents.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		d, err := s.repo.GetDepositForUpdate(ctx, tx, depositID)
 		if err != nil {
 			return err

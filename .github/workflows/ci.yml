@@ -1,10 +1,8 @@
 name: CI
 
-# Phase 7: routine CI never requires real provider credentials and cannot
-# initiate external financial transactions. Integration tests use the
-# embedded PostgreSQL provided by testsupport (isolated, per-run) and fake
-# provider HTTP servers; the process crash test is not run here (it is
-# gated and heavy) but its persisted-state equivalents run in the suite.
+# Phase 19: all third-party Actions SHA-pinned (version comments);
+# all installed tools version-pinned. No production secrets in CI:
+# tests use embedded PostgreSQL + fake providers only.
 on:
   push:
   pull_request:
@@ -12,17 +10,33 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Exactly-manifested toolchain: setup-go installs the go.mod version;
+  # local forbids silent toolchain downloads during the job.
+  GOTOOLCHAIN: local
+  GOFLAGS: "-mod=readonly"
+
 jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          go-version: "1.26.11"
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
           cache: true
+          cache-dependency-path: go.sum
+
+      - name: Module integrity
+        run: go mod verify
 
       - name: Formatting (gofmt)
         run: |
@@ -37,21 +51,191 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Provision pinned embedded PostgreSQL test archive
+        run: |
+          set -euo pipefail
+          version=18.3.0
+          artifact=embedded-postgres-binaries-linux-amd64
+          archive="$artifact-$version.txz"
+          base="https://repo.maven.apache.org/maven2/io/zonky/test/postgres/$artifact/$version"
+          cache="$HOME/work/.pgbin/cache"
+          mkdir -p "$cache"
+          curl --fail --silent --show-error --location --retry 3 "$base/$artifact-$version.jar" -o "$RUNNER_TEMP/postgres.jar"
+          curl --fail --silent --show-error --location --retry 3 "$base/$artifact-$version.jar.sha1" -o "$RUNNER_TEMP/postgres.sha1"
+          checksum=$(awk '{print $1}' "$RUNNER_TEMP/postgres.sha1")
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/postgres.jar" | sha1sum -c -
+          unzip -p "$RUNNER_TEMP/postgres.jar" postgres-linux-x86_64.txz > "$cache/$archive.tmp"
+          tar -tJf "$cache/$archive.tmp" > /dev/null
+          mv "$cache/$archive.tmp" "$cache/$archive"
+
+      - name: Provision isolated PostgreSQL 18.3 test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=embedded-postgres-binaries-linux-amd64-18.3.0
+          url="https://repo.maven.apache.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/18.3.0/${archive}.jar"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location --retry 3 "$url" -o "$tmp/postgres.jar"
+          curl --fail --silent --show-error --location --retry 3 "$url.sha256" -o "$tmp/postgres.sha256"
+          digest=$(tr -d '[:space:]' < "$tmp/postgres.sha256")
+          [[ "$digest" =~ ^[0-9a-fA-F]{64}$ ]]
+          printf '%s  %s\n' "$digest" "$tmp/postgres.jar" | sha256sum -c -
+          mkdir -p "$HOME/work/.pgbin/cache"
+          unzip -p "$tmp/postgres.jar" '*.txz' > "$tmp/postgres.txz"
+          test -s "$tmp/postgres.txz"
+          mv "$tmp/postgres.txz" "$HOME/work/.pgbin/cache/$archive.txz"
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-18
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+          /usr/lib/postgresql/18/bin/pg_dump --version
+          /usr/lib/postgresql/18/bin/psql --version
+
       - name: Unit and integration tests (isolated embedded PostgreSQL)
         run: go test ./... -count=1 -timeout 15m
+
+      - name: Reproducible binary build (double-build digest equality)
+        run: |
+          CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /tmp/paysplit-api-a ./cmd/api
+          CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /tmp/paysplit-api-b ./cmd/api
+          sha256sum /tmp/paysplit-api-a /tmp/paysplit-api-b
+          cmp /tmp/paysplit-api-a /tmp/paysplit-api-b && echo "reproducible: digests identical"
 
       - name: Race detection (concurrency-sensitive packages)
         run: |
           go test -race ./internal/kyc/ ./internal/payment/... ./internal/auth/ ./internal/middleware/ ./internal/resilience/ ./internal/database/ -count=1
-          go test -race ./tests/ -run 'TestRouting|TestF3|TestF4|TestKYCAudit|TestKYCSecurity|TestPhase7|TestConcurrent' -count=1 -timeout 15m
+          go test -race ./tests/ -run 'TestRouting|TestF3|TestF4|TestKYCAudit|TestKYCSecurity|TestPhase7|TestConcurrent|TestPhase18|TestPhase19' -count=1 -timeout 15m
 
-      - name: Secret scanning (gitleaks)
+      - name: Secret scanning (gitleaks v8.30.1, pinned)
         run: |
-          go install github.com/zricethezav/gitleaks/v8@latest
-          "$(go env GOPATH)/bin/gitleaks" detect --source . --no-git --config .gitleaks.toml || \
-            "$(go env GOPATH)/bin/gitleaks" detect --source . --no-git
+          go install github.com/zricethezav/gitleaks/v8@v8.30.1
+          "$(go env GOPATH)/bin/gitleaks" detect --source . --no-git --config .gitleaks.toml
 
-      - name: Dependency vulnerability scanning (govulncheck)
+      - name: Dependency vulnerability scanning (govulncheck v1.10.0, pinned)
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           "$(go env GOPATH)/bin/govulncheck" ./...
+
+      - name: Static analysis (gosec v2.30.0, pinned, HIGH severity gate)
+        run: |
+          go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+          "$(go env GOPATH)/bin/gosec" -severity high ./...
+
+      - name: Workflow lint (actionlint v1.7.12, pinned, checksum-verified)
+        run: |
+          ver=1.7.12
+          curl -sL -o actionlint.tar.gz "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz"
+          curl -sL -o checksums.txt "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_checksums.txt"
+          grep linux_amd64 checksums.txt | sha256sum -c -
+          tar xzf actionlint.tar.gz actionlint
+          ./actionlint -color=false
+
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Toolchain version parity (go.mod vs Dockerfile builder)
+        run: |
+          modv=$(awk '/^go /{print $2; exit}' go.mod)
+          dockv=$(sed -nE 's/^FROM golang:([0-9]+\.[0-9]+\.[0-9]+)(-[[:alnum:]._-]+)?@sha256:[0-9a-f]{64} AS build$/\1/p' Dockerfile)
+          echo "go.mod=$modv Dockerfile=$dockv"
+          if [ -z "$modv" ] || [ -z "$dockv" ] || [ "$modv" != "$dockv" ]; then echo "toolchain version mismatch"; exit 1; fi
+
+      # hadolint v2.16.1 (Haskell) takes -t/--failure-threshold, not
+      # --severity. DL3018 (apk version pinning) is ignored narrowly:
+      # builder-stage-only packages track the pinned alpine base.
+      - name: Dockerfile lint (hadolint v2.16.1, pinned, checksum-verified)
+        run: |
+          curl --fail --silent --show-error --location --retry 3 -o hadolint "https://github.com/hadolint/hadolint/releases/download/v2.16.1/hadolint-linux-x86_64"
+          curl --fail --silent --show-error --location --retry 3 -o hadolint_checksums.sha256 "https://github.com/hadolint/hadolint/releases/download/v2.16.1/checksums.sha256"
+          grep hadolint-linux-x86_64 hadolint_checksums.sha256 | sed -E 's/[[:space:]]+\*?hadolint-linux-x86_64$/  hadolint/' | sha256sum -c -
+          chmod +x hadolint
+          ./hadolint -t warning --ignore DL3018 Dockerfile
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      # No cache-to: build cache is never written from PR-triggered runs
+      # (cache-poisoning boundary); cache-from reads only.
+      - name: Build image (load only, never pushed from CI)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          load: true
+          tags: paysplit:ci
+          cache-from: type=gha
+
+      # Severity policy (Phase 19 plan §8.4, maintainer-tuned): fixable
+      # CRITICAL findings gate; HIGH findings are reported non-gating
+      # until the maintainer ratifies a HIGH gate. This is an explicit
+      # policy choice, not a masked failure.
+      # Runtime smoke checks (final acceptance §F): the image must run
+      # its entrypoint as the nonroot user under a read-only rootfs with
+      # all capabilities dropped and no-new-privileges. The API binary
+      # is expected to fail fast on missing configuration (no env in
+      # this smoke run) — a non-zero exit mentioning configuration
+      # proves the binary actually executed as nonroot in the hardened
+      # container; exit 0, 126/127 (permission/not-found), or a hang
+      # would fail this step. The image is never pushed for testing.
+      - name: Runtime hardening smoke checks (nonroot, read-only, cap-drop)
+        run: |
+          set -eu
+          user=$(docker image inspect paysplit:ci --format '{{.Config.User}}')
+          entry=$(docker image inspect paysplit:ci --format '{{join .Config.Entrypoint " "}}')
+          echo "image user=$user entrypoint=$entry"
+          case "$user" in nonroot|nonroot:nonroot|65534|65534:65534) ;; *) echo "unexpected image user: $user"; exit 1;; esac
+          set +e
+          out=$(timeout 20 docker run --rm --read-only --cap-drop ALL --security-opt no-new-privileges:true --tmpfs /tmp paysplit:ci 2>&1)
+          code=$?
+          set -e
+          echo "smoke exit=$code output=$out"
+          if [ "$code" -eq 0 ] || [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; then echo "smoke run did not execute as expected"; exit 1; fi
+          printf '%s' "$out" | grep -Eiq 'invalid configuration|DATABASE_URL|JWT_SECRET|api exited' || { echo "smoke output did not show expected config failure"; exit 1; }
+
+      # trivy-action's own default version input is v0.70.0, so the
+      # scanner version is pinned explicitly here (verified against
+      # action.yaml at the pinned SHA above; its internal setup-trivy
+      # and actions/cache references are likewise SHA-pinned upstream).
+      - name: Image vulnerability scan — CRITICAL gate (Trivy v0.77.0 via SHA-pinned action)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: paysplit:ci
+          format: table
+          severity: CRITICAL
+          exit-code: "1"
+          ignore-unfixed: true
+          version: v0.77.0
+
+      - name: Image vulnerability report — HIGH (non-gating)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: paysplit:ci
+          format: table
+          severity: HIGH
+          exit-code: "0"
+          ignore-unfixed: true
+          version: v0.77.0
+
+      - name: SBOM (Syft v1.57.2 via SHA-pinned action, CycloneDX)
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          image: paysplit:ci
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+          syft-version: v1.57.2
+          upload-release-assets: "false"
+
+      - name: Validate SBOM + record image digest
+        run: |
+          python3 -c "import json; d=json.load(open('sbom.cdx.json')); assert d.get('bomFormat')=='CycloneDX', d.get('bomFormat'); assert len(d.get('components',[]))>0; print('SBOM components:', len(d['components']))"
+          docker image inspect paysplit:ci --format '{{index .RepoDigests 0}}' || docker image inspect paysplit:ci --format '{{.Id}}'
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 90

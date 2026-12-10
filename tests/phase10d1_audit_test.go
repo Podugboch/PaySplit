@@ -100,6 +100,9 @@ func TestPhase10D1_GlobalSuspensionAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	adminToken, _ := h.login(email)
+	// Phase 12: the direct-SQL promotion bumped token_version (trigger),
+	// so the pre-promotion owner token is revoked; re-login for a live one.
+	token, _ = h.login(email)
 
 	h.sendDepositWithSender("d1_susp_ref", 50_000_000, email, "ACME LTD", "058", "0011223344", "Salary for June")
 	h.recordAndConfirmDeposit(userID, "d1_susp_ref")
@@ -130,9 +133,11 @@ func TestPhase10D1_GlobalSuspensionAcrossInstances(t *testing.T) {
 	if got := h.walletBalance(userID, "savings"); got != 5_000_000 {
 		t.Fatalf("savings after manual=%d, want 5000000", got)
 	}
-	// Lift suspension via API; B now distributes the remainder exactly once.
+	// Lift suspension via API (Phase 14: dual approval consumed);
+	// B now distributes the remainder exactly once.
+	resumeIntent := h.p14ApproveFor(t, adminToken, "salary.resume", "global", "p10d1-resume-1")
 	st, _, _ = h.do("PUT", "/v1/admin/salary-identification/suspension",
-		map[string]any{"suspended": false, "reason": "audit done"}, adminToken, nil)
+		map[string]any{"suspended": false, "reason": "audit done", "approval_intent_id": resumeIntent}, adminToken, nil)
 	if st != http.StatusOK {
 		t.Fatalf("lift suspension status=%d", st)
 	}

@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"errors"
 	"testing"
 
@@ -82,7 +81,7 @@ func TestAmbiguousOutcomeKeepsFundsReservedUntilVerified(t *testing.T) {
 	payoutID, _ := h.payoutRow()
 	uid, _ := uuid.Parse(userID)
 	pid, _ := uuid.Parse(payoutID)
-	if _, err := h.app.Payout.RetryPayout(context.Background(), uid, pid); !errors.Is(err, payout.ErrPayoutNotRetryable) {
+	if _, err := h.app.Payout.RetryPayout(h.ctx, uid, pid); !errors.Is(err, payout.ErrPayoutNotRetryable) {
 		t.Fatalf("retry on unknown outcome = %v, want ErrPayoutNotRetryable", err)
 	}
 
@@ -209,7 +208,7 @@ func TestConcurrentProcessPayoutSubmitsOnce(t *testing.T) {
 
 	results := make(chan error, 2)
 	for i := 0; i < 2; i++ {
-		go func() { results <- h.app.Payout.ProcessPayout(context.Background(), pid) }()
+		go func() { results <- h.app.Payout.ProcessPayout(h.ctx, pid) }()
 	}
 	for i := 0; i < 2; i++ {
 		if err := <-results; err != nil {

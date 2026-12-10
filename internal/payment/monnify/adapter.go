@@ -294,11 +294,37 @@ func normalizeDeposit(raw string) gateway.DepositStatus {
 // deliveries are accepted only when explicitly configured and never in
 // production.
 func (a *Adapter) VerifyWebhook(body []byte, headers http.Header) bool {
+	if len(headers.Values("Monnify-Signature")) > 1 {
+		return false
+	}
 	sig := headers.Get("Monnify-Signature")
 	if sig == "" {
 		return a.client.cfg.AllowUnsignedSandboxWebhooks && !a.client.cfg.Production
 	}
-	return VerifySignature(body, sig, a.client.cfg.SecretKey)
+	if !validHex128(sig) {
+		return false
+	}
+	if VerifySignature(body, sig, a.client.cfg.SecretKey) {
+		return true
+	}
+	// Previous secret accepted only inside the operator-managed
+	// rotation window (config removal revokes it immediately).
+	if a.client.cfg.SecretKeyPrevious != "" {
+		return VerifySignature(body, sig, a.client.cfg.SecretKeyPrevious)
+	}
+	return false
+}
+
+func validHex128(s string) bool {
+	if len(s) != 128 {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 // VerifySignature checks an HMAC-SHA512 webhook signature.

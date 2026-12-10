@@ -78,41 +78,32 @@ func (s *Service) Post(ctx context.Context, tx pgx.Tx, req PostRequest) (*Transa
 		return nil, ErrAccountNotFound
 	}
 
-	t := &Transaction{Reference: req.Reference, Kind: req.Kind, Description: req.Description,
-		ReversesID: req.Reverses, Entries: make([]Entry, 0, len(req.Postings))}
-	err = tx.QueryRow(ctx, `INSERT INTO ledger_transactions (reference, kind, description, reverses_transaction_id)
-		VALUES ($1, $2, $3, $4) RETURNING id, created_at, posted_at`,
-		req.Reference, req.Kind, req.Description, req.Reverses).Scan(&t.ID, &t.CreatedAt, &t.PostedAt)
+	// Phase 13 controlled boundary: the actual writes happen inside the
+	// SECURITY DEFINER post_ledger_transaction function, which re-validates
+	// balance/chain/non-negative/duplicate rules at the database layer.
+	// The pre-checks above remain for friendly errors and early rejection.
+	accountIDs := make([]uuid.UUID, len(req.Postings))
+	directions := make([]string, len(req.Postings))
+	amounts := make([]int64, len(req.Postings))
+	for i, p := range req.Postings {
+		accountIDs[i], directions[i], amounts[i] = p.AccountID, string(p.Direction), p.Amount
+	}
+	var reverses *uuid.UUID
+	if req.Reverses != nil {
+		reverses = req.Reverses
+	}
+	var txID uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT post_ledger_transaction($1,$2,$3,$4,$5,$6,$7)`,
+		req.Reference, req.Kind, req.Description, reverses, accountIDs, directions, amounts).Scan(&txID)
 	if err != nil {
 		return nil, database.MapError(err)
 	}
-
-	for _, p := range req.Postings {
-		st := accounts[p.AccountID]
-		delta := p.Amount
-		if p.Direction != st.normal {
-			delta = -p.Amount
-		}
-		after := st.before + delta
-		if after < 0 {
-			return nil, fmt.Errorf("%w: account %s would hold %d", ErrInsufficientFunds, p.AccountID, after)
-		}
-		e := Entry{TransactionID: t.ID, AccountID: p.AccountID, Direction: p.Direction,
-			AmountKobo: p.Amount, BalanceBefore: st.before, BalanceAfter: after}
-		err := tx.QueryRow(ctx, `INSERT INTO ledger_entries
-			(transaction_id, account_id, direction, amount_kobo, balance_before, balance_after)
-			VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at`,
-			e.TransactionID, e.AccountID, e.Direction, e.AmountKobo, e.BalanceBefore, e.BalanceAfter).
-			Scan(&e.ID, &e.CreatedAt)
-		if err != nil {
-			return nil, database.MapError(err)
-		}
-		if _, err := tx.Exec(ctx, `UPDATE ledger_accounts SET balance = $2 WHERE id = $1`, p.AccountID, after); err != nil {
-			return nil, database.MapError(err)
-		}
-		t.Entries = append(t.Entries, e)
+	_ = txID
+	full, err := s.GetByReference(ctx, tx, req.Reference)
+	if err != nil {
+		return nil, err
 	}
-	return t, nil
+	return full, nil
 }
 
 // GetByReference loads a posted transaction and its entries by reference.

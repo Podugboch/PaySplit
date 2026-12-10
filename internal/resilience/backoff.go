@@ -2,7 +2,8 @@ package resilience
 
 import (
 	"context"
-	"math/rand/v2"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"time"
 )
 
@@ -15,6 +16,15 @@ type Backoff struct {
 	JitterFraction float64
 	// Rand is injectable for deterministic tests; it returns [0,1).
 	Rand func() float64
+}
+
+// cryptoFloat64 returns a crypto/rand float in [0,1) (jitter source).
+func cryptoFloat64() float64 {
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return 0
+	}
+	return float64(binary.LittleEndian.Uint64(b[:])%1000000) / 1000000.0
 }
 
 // Duration returns the delay for a zero-based attempt.
@@ -41,7 +51,7 @@ func (b Backoff) Duration(attempt int) time.Duration {
 	if b.JitterFraction > 0 {
 		r := b.Rand
 		if r == nil {
-			r = rand.Float64
+			r = cryptoFloat64
 		}
 		// Full-ish jitter around the computed delay: [d*(1-j), d].
 		j := b.JitterFraction

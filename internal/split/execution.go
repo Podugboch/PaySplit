@@ -36,6 +36,16 @@ type ExecuteInput struct {
 
 // Execute calculates the split, records the execution, transfers savings and
 // returns pending payout allocations for the caller to turn into payouts.
+// PreviewInTx computes allocations inside the caller's transaction
+// without mutating money (Phase 16 whole-distribution risk precheck).
+func (s *ExecutionService) PreviewInTx(ctx context.Context, tx pgx.Tx, userID uuid.UUID, amountKobo int64) (*EngineResult, error) {
+	engineRules, err := s.rules.ActiveEngineRules(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return Calculate(amountKobo, engineRules)
+}
+
 func (s *ExecutionService) Execute(ctx context.Context, tx pgx.Tx, in ExecuteInput) (*Execution, []Allocation, error) {
 	if in.AmountKobo <= 0 {
 		return nil, nil, ErrInvalidAmount

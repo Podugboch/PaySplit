@@ -37,7 +37,7 @@ func NewFakeProvider() *FakeProvider {
 		caps:          gateway.Capabilities{},
 		Transfers:     map[string]*gateway.TransferResult{},
 		Deposits:      map[string]*gateway.DepositRecord{},
-		WebhookSecret: "fake-webhook-secret", WebhookHeaderName: "X-Fake-Signature",
+		WebhookSecret: "fake-webhook-secret", WebhookHeaderName: "X-Fake-Signature", // #nosec G101 -- synthetic test-fixture secret, not a real credential
 	}
 	for _, c := range []gateway.Capability{
 		gateway.CapVirtualAccounts, gateway.CapVirtualAccountVerification, gateway.CapBankListing,

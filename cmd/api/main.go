@@ -46,6 +46,7 @@ func run() error {
 		ReadTimeout:       cfg.RequestTimeout,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    32 << 10,
 	}
 
 	errCh := make(chan error, 1)

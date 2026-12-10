@@ -2,14 +2,23 @@ package app
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/pem"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/auditanchor"
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/httpx"
 	"github.com/Podugboch/PaySplit/internal/opsalerts"
 	"github.com/Podugboch/PaySplit/internal/payment/gateway"
+	"github.com/Podugboch/PaySplit/internal/recovery"
 	"github.com/Podugboch/PaySplit/migrations"
+	"github.com/jackc/pgx/v5"
 )
 
 // AdminHealth returns the admin-only operational health view (Phase 7):
@@ -223,5 +232,147 @@ func (a *App) OpsSnapshot(ctx context.Context) opsalerts.Snapshot {
 			snap.FundingAgeSeconds[provider] = &age
 		}
 	}
+	// Phase 20: recovery monitoring inputs (ages/flags only, no contents).
+	if a.RecoveryGate != nil {
+		if st, serr := a.RecoveryGate.State(ctx); serr == nil {
+			snap.RecoveryQuarantined = st.Quarantined
+		} else {
+			snap.RecoveryQuarantined = true // fail visible
+		}
+	}
+	if a.Config.BackupDir != "" {
+		snap.BackupConfigured = true
+		age, valid, invalid := authenticatedBackupAge(a.Config.BackupDir, a.Config.BackupSigningPubKey)
+		snap.BackupInvalid = invalid
+		if valid {
+			snap.BackupAgeSeconds = &age
+			snap.BackupStale = time.Duration(age*float64(time.Second)) > a.Config.BackupMaxAge
+		}
+	}
+	if a.Config.AuditAnchorDir != "" {
+		snap.AnchorConfigured = true
+		lag, invalid := anchorLagAndValidity(ctx, a)
+		snap.AnchorLagSeconds = lag
+		snap.AnchorInvalid = invalid
+		if lag != nil {
+			snap.AnchorLagStale = time.Duration(*lag*float64(time.Second)) > a.Config.AuditAnchorMaxLag
+		}
+	}
 	return snap
+}
+
+// EnforceAnchorPolicy durably suspends automatic distribution when anchor
+// enforcement is configured and the snapshot shows an invalid or stale
+// anchor. Resumption is NEVER automatic (maker-checker resume path only).
+func (a *App) EnforceAnchorPolicy(ctx context.Context, snap opsalerts.Snapshot) {
+	if !a.Config.AuditAnchorEnforceSuspend || !snap.AnchorConfigured {
+		return
+	}
+	if !(snap.AnchorInvalid || snap.AnchorLagStale || snap.AnchorLagSeconds == nil) {
+		return
+	}
+	if a.SalaryID == nil {
+		return
+	}
+	err := a.DB.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return a.SalaryID.SetAutoDistributionSuspended(ctx, tx, true, "system:audit-anchor", "audit anchor invalid or stale (Phase 20 enforce policy)")
+	})
+	if err != nil {
+		a.Log.Error("anchor_enforce_suspend_failed", "error", err)
+	}
+}
+
+// authenticatedBackupAge finds the newest .sql.gpg artifact in dir and
+// verifies its signed manifest + artifact digest (final acceptance §I).
+// Age comes from the AUTHENTICATED manifest created_at, never file mtime.
+// Returns (ageSeconds, valid, invalid): invalid=true when the newest
+// candidate fails verification.
+func authenticatedBackupAge(dir, pubKeyPath string) (float64, bool, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, false, false
+	}
+	var newestName string
+	var newestTime time.Time
+	found := false
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql.gpg") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if !found || info.ModTime().After(newestTime) {
+			newestName, newestTime, found = e.Name(), info.ModTime(), true
+		}
+	}
+	if !found {
+		return 0, false, false
+	}
+	pub, err := loadEd25519PubKey(pubKeyPath)
+	if err != nil {
+		return 0, false, true
+	}
+	artifact := filepath.Join(dir, newestName)
+	m, err := recovery.VerifyBackupManifest("", artifact, pub)
+	if err != nil {
+		return 0, false, true
+	}
+	created, err := recovery.ParseManifestTime(m)
+	if err != nil {
+		return 0, false, true
+	}
+	return time.Since(created).Seconds(), true, false
+}
+
+// anchorLagAndValidity verifies the anchor chain with the trusted keys in
+// <anchor-dir>/trusted and returns the lag of the latest checkpoint.
+// Any verification failure (including missing trusted keys) is invalid=true.
+func anchorLagAndValidity(ctx context.Context, a *App) (*float64, bool) {
+	dir := a.Config.AuditAnchorDir
+	trusted := map[string]ed25519.PublicKey{}
+	tDir := filepath.Join(dir, "trusted")
+	if entries, err := os.ReadDir(tDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".pem") {
+				continue
+			}
+			b, rerr := os.ReadFile(filepath.Join(tDir, e.Name()))
+			if rerr != nil {
+				continue
+			}
+			block, _ := pem.Decode(b)
+			if block == nil {
+				continue
+			}
+			k, perr := x509.ParsePKIXPublicKey(block.Bytes)
+			if perr != nil {
+				continue
+			}
+			if pub, ok := k.(ed25519.PublicKey); ok {
+				trusted[strings.TrimSuffix(e.Name(), ".pem")] = pub
+			}
+		}
+	}
+	if len(trusted) == 0 {
+		return nil, true
+	}
+	latest, err := auditanchor.VerifyAgainstDB(ctx, a.DB, dir, trusted, a.Config.AuditAnchorEnvID)
+	if err != nil {
+		// Distinguish lag (valid chain, old checkpoint) from invalid:
+		// recompute chain-only validity to classify.
+		if recs, lerr := auditanchor.Latest(dir); lerr == nil && len(recs) > 0 {
+			if _, verr := auditanchor.VerifyChain(recs, trusted, a.Config.AuditAnchorEnvID); verr == nil {
+				lag := time.Since(recs[len(recs)-1].Checkpoint.Timestamp).Seconds()
+				// Chain is valid but DB-head binding failed (truncation/
+				// rewrite) -> invalid. Lag alone is reported separately.
+				_ = lag
+				return nil, true
+			}
+		}
+		return nil, true
+	}
+	lag := time.Since(latest.Timestamp).Seconds()
+	return &lag, false
 }

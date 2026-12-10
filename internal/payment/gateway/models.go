@@ -22,7 +22,7 @@ const (
 	CapTransferVerification       Capability = "transfer_verification"
 	CapTransactionListing         Capability = "transaction_listing"
 	CapDepositDiscovery           Capability = "deposit_discovery"
-	CapWebhookVerification        Capability = "webhook_verification"
+	CapWebhookVerification        Capability = "webhook_verification" // #nosec G101 -- capability identifier string, not a credential
 	CapWebhookNormalization       Capability = "webhook_normalization"
 	CapHealthMonitoring           Capability = "health_monitoring"
 )

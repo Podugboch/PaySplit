@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/approvals"
 	"github.com/Podugboch/PaySplit/internal/beneficiary"
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/kyc"
@@ -15,6 +17,8 @@ import (
 	"github.com/Podugboch/PaySplit/internal/notification"
 	"github.com/Podugboch/PaySplit/internal/payment/gateway"
 	"github.com/Podugboch/PaySplit/internal/payment/routing"
+	"github.com/Podugboch/PaySplit/internal/recovery"
+	"github.com/Podugboch/PaySplit/internal/risk"
 	"github.com/Podugboch/PaySplit/internal/salaryid"
 	"github.com/Podugboch/PaySplit/internal/split"
 	"github.com/Podugboch/PaySplit/internal/user"
@@ -78,11 +82,16 @@ type Deps struct {
 	// kill-switch (Phase 10C.5): crediting and manual execution continue,
 	// automatic + scheduled distributions hold.
 	AutoDistributionSuspended bool
+	// Risk is the Phase 16 engine (nil = unwired constructions only;
+	// app wiring always sets it). When nil, payout paths behave as
+	// pre-Phase-16 (documented dev/compat posture).
+	Risk *risk.Service
 }
 
 // Service implements deposit processing and payout lifecycle.
 type Service struct {
 	db            *database.DB
+	approvalsSvc  *approvals.Service
 	repo          *Repository
 	users         *user.Repository
 	beneficiaries *beneficiary.Repository
@@ -105,6 +114,32 @@ type Service struct {
 	defaultProvider  string
 	salaryID         *salaryid.Service
 	autoSuspended    bool
+	riskSvc          *risk.Service
+	recoveryGate     *recovery.Gate
+}
+
+// SetRecoveryGate installs the Phase 20 quarantine gate (wired in
+// internal/app). Nil gate = ungated (unit construction only); the gate
+// fails closed on any state-read error.
+func (s *Service) SetRecoveryGate(g *recovery.Gate) { s.recoveryGate = g }
+
+func (s *Service) requireRecoveryCleared(ctx context.Context) error {
+	if s.recoveryGate == nil {
+		return nil
+	}
+	return s.recoveryGate.RequireFinancialAllowed(ctx)
+}
+
+// requireRecoveryClearedTx is the in-transaction linearization check
+// (final acceptance §D): it takes the shared recovery-boundary advisory lock inside tx so a
+// concurrent quarantine activation either linearizes after this mutation
+// commits or is observed here and aborts it. Must run after fencing and
+// before any financial mutation in tx.
+func (s *Service) requireRecoveryClearedTx(ctx context.Context, tx pgx.Tx) error {
+	if s.recoveryGate == nil {
+		return nil
+	}
+	return s.recoveryGate.RequireFinancialAllowedTx(ctx, tx)
 }
 
 // NewService builds the payout service.
@@ -114,11 +149,11 @@ func NewService(d Deps) *Service {
 		def = "paystack"
 	}
 	return &Service{
-		db: d.DB, repo: d.Repo, users: d.Users, beneficiaries: d.Beneficiaries,
+		db: d.DB, approvalsSvc: approvals.NewService(d.DB), repo: d.Repo, users: d.Users, beneficiaries: d.Beneficiaries,
 		wallets: d.Wallets, ledger: d.Ledger, splitExec: d.SplitExec, splitRepo: d.SplitRepo,
 		notifications: d.Notifications, provider: d.Provider, deposits: d.Deposits, queue: d.Queue, limits: d.Limits, log: d.Log,
 		providers: d.Providers, depositProviders: d.DepositProviders, router: d.Router, routingRepo: d.RoutingRepo,
-		routeDescriptors: d.RouteDescriptors, defaultProvider: def, salaryID: d.SalaryID,
+		routeDescriptors: d.RouteDescriptors, defaultProvider: def, salaryID: d.SalaryID, riskSvc: d.Risk,
 		autoSuspended: d.AutoDistributionSuspended,
 	}
 }
@@ -157,11 +192,67 @@ func (s *Service) RecordDeposit(ctx context.Context, userID uuid.UUID, amount in
 func (s *Service) RecordDepositFrom(ctx context.Context, provider string, userID uuid.UUID, amount int64, providerRef string, paidAt *time.Time, raw json.RawMessage, ev salaryid.EvidenceSnapshot) (bool, error) {
 	created := false
 	err := s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		// Phase 18: worker authority first (jobs row is the global
+		// first lock), then the source-event conflict boundary.
+		srcEvent := sourceWebhookEvent(ctx)
+		if err := s.fenceTarget(ctx, tx, "webhook_event", srcEvent); err != nil {
+			return err
+		}
+		if conflicted, cerr := s.lockDepositWebhookSource(ctx, tx, provider, providerRef, srcEvent); cerr != nil {
+			return cerr
+		} else if conflicted {
+			return ErrContradictoryEvidence
+		}
 		d := &SalaryDeposit{UserID: userID, AmountKobo: amount, Provider: provider, ProviderReference: providerRef, PaidAt: paidAt}
 		var err error
 		created, err = s.repo.CreateDeposit(ctx, tx, d, raw)
 		if err != nil || !created {
 			return err
+		}
+		if srcEvent != uuid.Nil {
+			if _, uerr := tx.Exec(ctx, `UPDATE salary_deposits SET source_webhook_event_id=$2 WHERE id=$1`, d.ID, srcEvent); uerr != nil {
+				return database.MapError(uerr)
+			}
+		}
+		// Phase 16 DepositDailyKobo (R-19 closure): the credit is a
+		// provider fact and is NEVER refused/discarded. When the
+		// rolling 24h deposit volume exceeds the tier cap, the deposit
+		// is flagged risk_hold (automatic distribution held; owner
+		// confirmation clears) and a risk assessment is recorded
+		// best-effort in a savepoint (accounting preservation takes
+		// precedence over assessment persistence here).
+		if s.limits.Tiers[0].DepositDailyKobo >= 0 {
+			var tier int
+			var dep24 int64
+			// FOR UPDATE serializes concurrent ingests for this user so
+			// the rolling-sum check cannot race past the cumulative cap.
+			if terr := tx.QueryRow(ctx, `SELECT kyc_tier FROM users WHERE id=$1 FOR UPDATE`, userID).Scan(&tier); terr == nil && tier >= 0 && tier <= 3 {
+				limit := s.limits.Tiers[tier].DepositDailyKobo
+				if limit > 0 {
+					_ = tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount_kobo),0) FROM salary_deposits
+						WHERE user_id=$1 AND created_at >= now() - interval '24 hours'`, userID).Scan(&dep24)
+					if dep24 > limit {
+						if _, uerr := tx.Exec(ctx, `UPDATE salary_deposits SET risk_hold=true WHERE id=$1`, d.ID); uerr != nil {
+							return uerr
+						}
+						d.RiskHold = true
+						if s.riskSvc != nil {
+							if _, serr := tx.Exec(ctx, `SAVEPOINT risk_deposit`); serr == nil {
+								_, aerr := s.riskSvc.Assess(ctx, tx, risk.OpInput{
+									OperationType: risk.OpDepositIngest, OperationID: d.ID.String(),
+									OperationInstance: "deposit:" + d.ID.String(),
+									UserID:            userID, AmountKobo: amount,
+								})
+								if aerr != nil {
+									_, _ = tx.Exec(ctx, `ROLLBACK TO SAVEPOINT risk_deposit`)
+									s.log.Warn("deposit risk assessment failed; credit preserved, distribution held", "deposit_id", d.ID, "error", aerr)
+								}
+								_, _ = tx.Exec(ctx, `RELEASE SAVEPOINT risk_deposit`)
+							}
+						}
+					}
+				}
+			}
 		}
 		if ev.Provider == "" {
 			ev.Provider = provider
@@ -194,7 +285,21 @@ func (s *Service) RecordDepositFrom(ctx context.Context, provider string, userID
 // the split exactly once. The deposit row lock plus unique execution per
 // deposit prevent duplicate execution across concurrent workers.
 func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID) error {
+	// Phase 20 quarantine: no deposit credit/distribution while quarantined
+	// (evidence ingestion at the webhook boundary is unaffected).
+	if err := s.requireRecoveryCleared(ctx); err != nil {
+		return err
+	}
 	return s.db.RetryTx(ctx, pgx.TxOptions{}, 3, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "deposit", depositID); err != nil {
+			return err
+		}
+		// Phase 20 §D linearization: boundary-locked re-check inside the credit
+		// transaction so a quarantine activated mid-flight either
+		// linearizes after this credit commits or aborts it before posting.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		d, err := s.repo.GetDepositForUpdate(ctx, tx, depositID)
 		if err != nil {
 			return err
@@ -206,6 +311,31 @@ func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID)
 		alreadyCredited := d.Status == "processed" || d.Status == "failed"
 		if alreadyCredited && execExists {
 			return nil // distributed (or business-error settled) exactly once
+		}
+		// Phase 17 carry-forward / Phase 18 §3.1: serialize against
+		// webhook conflict recording on the source event row inside
+		// this credit transaction. A conflict committed before this
+		// lock is observed here and blocks credit/distribution; one
+		// arriving later waits on the row lock and lands afterwards
+		// as a post-credit discrepancy (never auto-reversed).
+		{
+			src := uuid.Nil
+			if d.SourceWebhookEventID != nil {
+				src = *d.SourceWebhookEventID
+			}
+			if ctxSrc := sourceWebhookEvent(ctx); ctxSrc != uuid.Nil {
+				src = ctxSrc
+			}
+			conflicted, cerr := s.lockDepositWebhookSource(ctx, tx, d.Provider, d.ProviderReference, src)
+			if cerr != nil {
+				return cerr
+			}
+			if conflicted {
+				if !alreadyCredited {
+					return s.repo.SetDepositStatus(ctx, tx, d.ID, "failed")
+				}
+				return nil // credited already: block further distribution only
+			}
 		}
 		u, err := s.users.GetByID(ctx, tx, d.UserID)
 		if err != nil {
@@ -243,7 +373,7 @@ func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID)
 					return err
 				}
 			}
-			if s.effectiveAutoSuspended(ctx, tx) || (s.salaryID != nil && (d.ClassificationStatus != salaryid.ClassSalaryEligible || s.distributionSuspended(ctx, tx, d.UserID) || s.activationBlocked(ctx, tx, d.UserID, freshAvail))) {
+			if s.effectiveAutoSuspended(ctx, tx) || d.RiskHold || (s.salaryID != nil && (d.ClassificationStatus != salaryid.ClassSalaryEligible || s.distributionSuspended(ctx, tx, d.UserID) || s.activationBlocked(ctx, tx, d.UserID, freshAvail))) {
 				s.log.Warn("deposit held pending salary confirmation",
 					"user_id", d.UserID, "deposit_id", d.ID, "classification", d.ClassificationStatus)
 				if nerr := s.notifications.EnqueuePayoutResultDeduped(ctx, tx, u, d.AmountKobo,
@@ -258,7 +388,7 @@ func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID)
 			// Re-drive after classification/confirmation: credit already
 			// posted exactly once; distribute only the unconsumed remainder.
 			// A reversal deficit suspends automatic distribution (decision 6).
-			if s.effectiveAutoSuspended(ctx, tx) || (s.salaryID != nil && (d.ClassificationStatus != salaryid.ClassSalaryEligible || s.distributionSuspended(ctx, tx, d.UserID) || s.activationBlocked(ctx, tx, d.UserID, collection.AvailableBalance))) {
+			if s.effectiveAutoSuspended(ctx, tx) || d.RiskHold || (s.salaryID != nil && (d.ClassificationStatus != salaryid.ClassSalaryEligible || s.distributionSuspended(ctx, tx, d.UserID) || s.activationBlocked(ctx, tx, d.UserID, collection.AvailableBalance))) {
 				return nil
 			}
 			if s.salaryID != nil {
@@ -274,6 +404,51 @@ func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID)
 					s.log.Error("confirmed deposit cannot re-drive: wallet balance short",
 						"deposit_id", d.ID, "distributable", distributable, "available", collection.AvailableBalance)
 					return nil // fail closed; no partial distribution
+				}
+			}
+		}
+
+		// Phase 16 §I whole-distribution precheck (deposit path):
+		// assess every payout leg before the split executes; a held
+		// leg holds the whole distribution (credit already posted is
+		// accounting; no split/provenance/payout mutation occurs).
+		if s.riskSvc != nil {
+			preview, perr := s.splitExec.PreviewInTx(ctx, tx, d.UserID, distributable)
+			if perr == nil && preview != nil {
+				held := false
+				for _, pa := range preview.Allocations {
+					if pa.Kind != split.AllocationPayout || pa.BeneficiaryID == nil {
+						continue
+					}
+					inst := riskContext{instanceBase: "deposit:" + d.ID.String()}.instanceFor(d.UserID, *pa.BeneficiaryID, pa.RuleID, uuid.Nil)
+					if execd, derr := s.instanceExecuted(ctx, tx, inst); derr != nil {
+						return derr
+					} else if execd {
+						held = true
+						break
+					}
+					res, aerr := s.riskSvc.Assess(ctx, tx, risk.OpInput{
+						OperationType: risk.OpPayoutCreate, OperationID: "",
+						OperationInstance: inst,
+						UserID:            d.UserID, WalletID: &collection.ID, BeneficiaryID: pa.BeneficiaryID,
+						AmountKobo: pa.AmountKobo, RequireTier2: true, ReserveVelocity: false,
+					})
+					if aerr != nil {
+						return aerr
+					}
+					if !res.Allowed() {
+						held = true
+						break
+					}
+				}
+				if held {
+					if nerr := s.notifications.EnqueuePayoutResultDeduped(ctx, tx, u, d.AmountKobo,
+						"deposit "+d.ProviderReference, "held",
+						"Your distribution is on hold pending verification of a payout destination. No funds were distributed.",
+						"riskhold:"+d.ID.String()); nerr != nil {
+						s.log.Error("enqueue risk-held notification", "error", nerr)
+					}
+					return s.repo.SetDepositStatus(ctx, tx, d.ID, "processed")
 				}
 			}
 		}
@@ -295,7 +470,7 @@ func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID)
 			return err
 		}
 
-		if err := s.createPayouts(ctx, tx, u, collection.ID, exec, allocs); err != nil {
+		if err := s.createPayouts(ctx, tx, u, collection.ID, exec, allocs, riskContext{instanceBase: "deposit:" + d.ID.String()}); err != nil {
 			return err
 		}
 		// Phase 10C.3: atomically consume exactly the provenance this
@@ -325,6 +500,29 @@ func (s *Service) ProcessSalaryDeposit(ctx context.Context, depositID uuid.UUID)
 		}
 		return s.repo.SetDepositStatus(ctx, tx, d.ID, "processed")
 	})
+}
+
+// restrictedIdentified returns net identified-bucket provenance
+// belonging to velocity-restricted (risk_hold) deposits, optionally
+// payroll-scoped. Entry-derived like AvailableForBucket.
+func (s *Service) restrictedIdentified(ctx context.Context, tx pgx.Tx, userID uuid.UUID, payrollSourceID *uuid.UUID) (int64, error) {
+	q := `SELECT COALESCE(SUM(p.amount_kobo),0) FROM provenance_entries p
+		JOIN salary_deposits d ON d.id = p.salary_deposit_id
+		WHERE p.user_id = $1 AND p.bucket = 'identified' AND d.risk_hold`
+	args := []any{userID}
+	if payrollSourceID != nil {
+		q += ` AND p.payroll_source_id = $2`
+		args = append(args, *payrollSourceID)
+	}
+	var sum int64
+	err := tx.QueryRow(ctx, q, args...).Scan(&sum)
+	if err != nil {
+		return 0, err
+	}
+	if sum < 0 {
+		sum = 0
+	}
+	return sum, nil
 }
 
 // movedAmountForExecution sums what a split actually moved out of the
@@ -380,23 +578,101 @@ var ErrProvenanceDriftSuspended = errors.New("payout: provenance drift suspends 
 // ExecuteManual runs a split against the collection wallet's existing balance.
 // sel optionally scopes provenance consumption to one deposit or payroll
 // profile (Phase 10C.4); the zero selection is general execution.
+// riskContext carries Phase 16 session/device context from HTTP
+// handlers into the money transaction (workers pass the zero value:
+// device unknown, step-up unsatisfiable -> HOLD, never silent allow).
+type riskContext struct {
+	sessionID *uuid.UUID
+	deviceRaw string
+	// operationInstance is the client-supplied durable identity of the
+	// intended payment (manual re-execution of a held leg reuses it;
+	// independent payments supply distinct values). instanceBase is
+	// the system-derived stable base (deposit id / schedule id).
+	operationInstance string
+	instanceBase      string
+}
+
+// instanceFor resolves the durable operation identity for one payout
+// leg: client instance > system base > allocation identity. Always
+// namespaced by user so client-supplied values cannot collide across
+// accounts in the global reservation index.
+func (rc riskContext) instanceFor(userID, beneficiaryID, ruleID, allocationID uuid.UUID) string {
+	leg := beneficiaryID.String()
+	if ruleID != uuid.Nil {
+		leg += ":" + ruleID.String()
+	}
+	switch {
+	case rc.operationInstance != "":
+		return "op:" + userID.String() + ":" + rc.operationInstance + ":" + leg
+	case rc.instanceBase != "":
+		return "op:" + userID.String() + ":" + rc.instanceBase + ":" + leg
+	default:
+		return "payout:" + allocationID.String()
+	}
+}
+
 func (s *Service) ExecuteManual(ctx context.Context, userID uuid.UUID, amount int64, sel salaryid.ManualSelection) (*split.Execution, error) {
-	return s.execute(ctx, userID, amount, "manual", false, nil, sel)
+	return s.execute(ctx, userID, amount, "manual", false, nil, sel, riskContext{})
+}
+
+// ExecuteManualWithRisk is ExecuteManual with session/device context
+// for risk signals and step-up evidence binding. operationInstance is
+// the client-supplied durable identity of the intended payment
+// (empty = allocation-derived identity).
+func (s *Service) ExecuteManualWithRisk(ctx context.Context, userID uuid.UUID, amount int64, sel salaryid.ManualSelection, sessionID *uuid.UUID, deviceRaw string, operationInstance string) (*split.Execution, error) {
+	return s.execute(ctx, userID, amount, "manual", false, nil, sel, riskContext{sessionID: sessionID, deviceRaw: deviceRaw, operationInstance: operationInstance})
+}
+
+// ExecuteScheduledRisk is ExecuteScheduled with the durable schedule
+// identity for stable per-leg operation instances across cycles.
+func (s *Service) ExecuteScheduledRisk(ctx context.Context, userID uuid.UUID, amount int64, allowPartial bool, payrollSourceID *uuid.UUID, scheduleKey string) (*split.Execution, error) {
+	rc := riskContext{instanceBase: scheduleKey}
+	return s.execute(ctx, userID, amount, "scheduled", allowPartial, payrollSourceID, salaryid.ManualSelection{}, rc)
 }
 
 // ExecuteScheduled runs a split triggered by a pay-cycle schedule.
 // amount == 0 means "all spendable identified funds". allowPartial and
 // payrollSourceID come from the schedule row (Phase 10C.3, decision 1).
 func (s *Service) ExecuteScheduled(ctx context.Context, userID uuid.UUID, amount int64, allowPartial bool, payrollSourceID *uuid.UUID) (*split.Execution, error) {
-	return s.execute(ctx, userID, amount, "scheduled", allowPartial, payrollSourceID, salaryid.ManualSelection{})
+	return s.execute(ctx, userID, amount, "scheduled", allowPartial, payrollSourceID, salaryid.ManualSelection{}, riskContext{})
 }
 
-func (s *Service) execute(ctx context.Context, userID uuid.UUID, amount int64, source string, allowPartial bool, payrollSourceID *uuid.UUID, sel salaryid.ManualSelection) (*split.Execution, error) {
+func (s *Service) execute(ctx context.Context, userID uuid.UUID, amount int64, source string, allowPartial bool, payrollSourceID *uuid.UUID, sel salaryid.ManualSelection, rc riskContext) (*split.Execution, error) {
+	// Phase 20 quarantine: no new reservations/distributions while quarantined.
+	if err := s.requireRecoveryCleared(ctx); err != nil {
+		return nil, err
+	}
 	var exec *split.Execution
+	var heldWhole bool
 	// RetryTx: distribution txs lock counter+wallet+deposits in orders
 	// that can contend with the deposit path; bounded retry on
 	// serialization/deadlock is the documented backstop (design §5.6).
 	err := s.db.RetryTx(ctx, pgx.TxOptions{}, 3, func(tx pgx.Tx) error {
+		if source == "scheduled" {
+			parts := strings.Split(rc.instanceBase, ":")
+			var schedID uuid.UUID
+			if len(parts) == 3 && parts[0] == "schedule" {
+				schedID, _ = uuid.Parse(parts[1])
+			}
+			if schedID == uuid.Nil {
+				return fmt.Errorf("%w: scheduled execution without schedule identity", ErrStaleWorker)
+			}
+			if err := s.fenceTarget(ctx, tx, "schedule", schedID); err != nil {
+				return err
+			}
+		} else if err := s.fence(ctx, tx); err != nil {
+			return err
+		}
+		// Phase 20 §D linearization (final acceptance): lock the recovery
+		// boundary advisory lock inside this transaction, after fencing and
+		// before any reservation/saving/provenance mutation. A concurrent
+		// quarantine activation blocks on the row lock until this commits
+		// (mutation linearizes first) or commits first, in which case this
+		// check observes quarantined=true and aborts with no effects.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
+		heldWhole = false
 		u, err := s.users.GetByID(ctx, tx, userID)
 		if err != nil {
 			return err
@@ -420,7 +696,11 @@ func (s *Service) execute(ctx context.Context, userID uuid.UUID, amount int64, s
 			if err != nil {
 				return err
 			}
-			spendable := availIdentified - bal.Deficit
+			// Phase 16 §D: identified provenance of velocity-restricted
+			// deposits is not schedulable until independent review
+			// clears the restriction.
+			restricted, _ := s.restrictedIdentified(ctx, tx, userID, payrollSourceID)
+			spendable := availIdentified - bal.Deficit - restricted
 			if spendable < 0 {
 				spendable = 0
 			}
@@ -444,6 +724,67 @@ func (s *Service) execute(ctx context.Context, userID uuid.UUID, amount int64, s
 		if collection.AvailableBalance < amount {
 			return wallet.ErrInsufficientWalletBalance
 		}
+		// Phase 16 §D (manual): distribution must not spend provenance
+		// under an enforced deposit-velocity restriction. Owner
+		// confirmation of salary provenance does not clear it; only
+		// approved independent review does.
+		if source == "manual" && s.salaryID != nil && bal != nil {
+			if sel.DepositID != nil {
+				var held bool
+				_ = tx.QueryRow(ctx, `SELECT risk_hold FROM salary_deposits WHERE id=$1 AND user_id=$2`, *sel.DepositID, userID).Scan(&held)
+				if held {
+					return ErrRiskHeldDeposit
+				}
+			}
+			if bal.IdentifiedUnconsumed > 0 {
+				restricted, _ := s.restrictedIdentified(ctx, tx, userID, sel.PayrollSourceID)
+				allowed := bal.UnconfirmedUnconsumed + bal.IdentifiedUnconsumed - restricted
+				if allowed < bal.UnconfirmedUnconsumed {
+					allowed = bal.UnconfirmedUnconsumed
+				}
+				if amount > allowed {
+					return ErrRiskHeldDeposit
+				}
+			}
+		}
+		// Phase 16 §I whole-distribution risk precheck: when a stable
+		// operation identity exists (client instance / schedule cycle /
+		// deposit), assess every payout leg BEFORE any split mutation.
+		// A held leg commits only the assessments (locks released on
+		// commit) and holds the whole distribution — no savings legs,
+		// no provenance consumption, no reservations. Fallback
+		// allocation-derived executions keep per-leg containment in
+		// createPayouts (documented legacy service constructions).
+		if s.riskSvc != nil && (rc.operationInstance != "" || rc.instanceBase != "") {
+			preview, perr := s.splitExec.PreviewInTx(ctx, tx, userID, amount)
+			if perr == nil && preview != nil {
+				for _, pa := range preview.Allocations {
+					if pa.Kind != split.AllocationPayout || pa.BeneficiaryID == nil {
+						continue
+					}
+					inst := rc.instanceFor(userID, *pa.BeneficiaryID, pa.RuleID, uuid.Nil)
+					if execd, derr := s.instanceExecuted(ctx, tx, inst); derr != nil {
+						return derr
+					} else if execd {
+						heldWhole = true
+						return nil
+					}
+					res, aerr := s.riskSvc.Assess(ctx, tx, risk.OpInput{
+						OperationType: risk.OpPayoutCreate, OperationID: "",
+						OperationInstance: inst,
+						UserID:            userID, SessionID: rc.sessionID, WalletID: &collection.ID, BeneficiaryID: pa.BeneficiaryID,
+						AmountKobo: pa.AmountKobo, DeviceRaw: rc.deviceRaw, RequireTier2: true, ReserveVelocity: false,
+					})
+					if aerr != nil {
+						return aerr
+					}
+					if !res.Allowed() {
+						heldWhole = true
+						return nil
+					}
+				}
+			}
+		}
 		e, allocs, err := s.splitExec.Execute(ctx, tx, split.ExecuteInput{
 			UserID: userID, AmountKobo: amount, Source: source,
 			Reference: "split:" + source + ":" + uuid.NewString(),
@@ -451,7 +792,7 @@ func (s *Service) execute(ctx context.Context, userID uuid.UUID, amount int64, s
 		if err != nil {
 			return err
 		}
-		if err := s.createPayouts(ctx, tx, u, collection.ID, e, allocs); err != nil {
+		if err := s.createPayouts(ctx, tx, u, collection.ID, e, allocs, rc); err != nil {
 			return err
 		}
 		// Phase 10C.3 provenance consumption, atomic with the split:
@@ -545,13 +886,60 @@ func (s *Service) execute(ctx context.Context, userID uuid.UUID, amount int64, s
 	if err != nil {
 		return nil, err
 	}
+	if heldWhole {
+		return nil, ErrRiskHoldWhole
+	}
 	return exec, nil
+}
+
+// instanceExecuted reports whether this durable operation instance
+// already produced a linked payout (creation/retry assessment), i.e.
+// a replay of a completed intended payment (§A).
+func (s *Service) instanceExecuted(ctx context.Context, tx pgx.Tx, instance string) (bool, error) {
+	if instance == "" {
+		return false, nil
+	}
+	var exists bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM risk_assessments
+		WHERE operation_instance=$1 AND execution_link<>'' AND operation_type IN ('payout_create','payout_retry'))`, instance).Scan(&exists)
+	return exists, err
 }
 
 // createPayouts turns payout allocations into funded payout rows. KYC limits
 // and wallet balance are enforced per allocation; a failing allocation is
 // marked failed without blocking the others.
-func (s *Service) createPayouts(ctx context.Context, tx pgx.Tx, u *user.User, collectionWalletID uuid.UUID, exec *split.Execution, allocs []split.Allocation) error {
+func riskFailReason(res *risk.Result) string {
+	code := ""
+	if res != nil && len(res.ReasonCodes) > 0 {
+		code = res.ReasonCodes[0]
+	}
+	switch code {
+	case "velocity_limit", "beneficiary_velocity_limit":
+		return "This payout is on hold: a velocity limit has been reached."
+	case "new_destination":
+		return "This payout is on hold: the destination is new or recently changed and needs confirmation."
+	case "recent_recovery":
+		return "This payout requires additional authentication after a recent account change."
+	case "large_amount":
+		return "This payout requires additional authentication."
+	case "unfamiliar_device":
+		return "This payout is awaiting independent review."
+	case "account_suspended":
+		return "This payout is blocked: the account is suspended."
+	case "ownership_tier_required":
+		return "Ownership verification (face match with liveness) is required before payouts."
+	case "insufficient_balance":
+		return "Insufficient wallet balance for this payout."
+	case "missing_policy", "invalid_policy":
+		return "This payout is blocked: the active risk policy is unavailable."
+	case "review_rejected":
+		return "This payout was declined on independent review."
+	default:
+		return "This payout is on hold pending verification."
+	}
+}
+
+func (s *Service) createPayouts(ctx context.Context, tx pgx.Tx, u *user.User, collectionWalletID uuid.UUID, exec *split.Execution, allocs []split.Allocation, rc riskContext) error {
 	now := time.Now().UTC()
 	if u.KYCTier < 2 {
 		// Ownership gate: demographic-only verification (tier 1) or none
@@ -582,12 +970,20 @@ func (s *Service) createPayouts(ctx context.Context, tx pgx.Tx, u *user.User, co
 		if a.Kind != split.AllocationPayout || a.Status != split.AllocationPending {
 			continue
 		}
+		var dedupeKey string
 		fail := func(reason string) error {
 			if err := s.splitRepo.UpdateAllocationStatus(ctx, tx, a.ID, split.AllocationFailed, &reason); err != nil {
 				return err
 			}
-			if err := s.notifications.EnqueuePayoutResult(ctx, tx, u, a.AmountKobo, "allocation "+a.ID.String(), "failed", reason); err != nil {
-				s.log.Error("enqueue payout failure notification", "error", err)
+			var nerr error
+			if dedupeKey != "" {
+				// Risk-held legs: deduplicated by assessment (no amplification).
+				nerr = s.notifications.EnqueuePayoutResultDeduped(ctx, tx, u, a.AmountKobo, "allocation "+a.ID.String(), "failed", reason, dedupeKey)
+			} else {
+				nerr = s.notifications.EnqueuePayoutResult(ctx, tx, u, a.AmountKobo, "allocation "+a.ID.String(), "failed", reason)
+			}
+			if nerr != nil {
+				s.log.Error("enqueue payout failure notification", "error", nerr)
 			}
 			return nil
 		}
@@ -610,17 +1006,77 @@ func (s *Service) createPayouts(ctx context.Context, tx pgx.Tx, u *user.User, co
 			}
 			continue
 		}
+		// Phase 16 shared money-out boundary: per-allocation risk
+		// assessment (signals + hard prohibitions + versioned rules +
+		// atomic velocity reservation) inside this transaction, after
+		// the tier gate and before payout insertion/debit. A refused
+		// leg fails alone (funds stay in the collection wallet,
+		// provenance is not consumed for it) — held-leg semantics.
+		var riskRes *risk.Result
+		ruleID := uuid.Nil
+		if a.RuleID != nil {
+			ruleID = *a.RuleID
+		}
+		opInstance := rc.instanceFor(u.ID, b.ID, ruleID, a.ID)
+		if s.riskSvc != nil && rc.operationInstance != "" {
+			// §A replay guard: a client-supplied instance that already
+			// produced a payout must never create a second effect,
+			// whatever parameters the retry carries.
+			if execd, derr := s.instanceExecuted(ctx, tx, opInstance); derr != nil {
+				return derr
+			} else if execd {
+				dedupeKey = "riskdup:" + opInstance
+				if ferr := fail("This payment operation has already been executed."); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+		}
+		if s.riskSvc != nil {
+			res, rerr := s.riskSvc.Assess(ctx, tx, risk.OpInput{
+				OperationType: risk.OpPayoutCreate, OperationID: exec.ID.String(),
+				OperationInstance: opInstance,
+				UserID:            u.ID, SessionID: rc.sessionID, WalletID: &collectionWalletID, BeneficiaryID: &b.ID,
+				AmountKobo: a.AmountKobo, DeviceRaw: rc.deviceRaw, RequireTier2: true, ReserveVelocity: true,
+			})
+			if rerr != nil {
+				return rerr
+			}
+			riskRes = res
+			if !res.Allowed() {
+				dedupeKey = "risk:" + res.AssessmentID.String()
+				if ferr := fail(riskFailReason(res)); ferr != nil {
+					return ferr
+				}
+				continue
+			}
+		}
 		p := &Payout{
 			UserID: u.ID, ExecutionID: exec.ID, AllocationID: a.ID, BeneficiaryID: b.ID,
 			AmountKobo: a.AmountKobo, Reference: "payout:" + a.ID.String(), Provider: "paystack",
 			RecipientCode: *b.RecipientCode, Status: StatusPending,
+			BeneficiaryVersion: b.DestinationVersion, DestinationDigest: b.DestinationDigest,
+		}
+		if riskRes != nil {
+			// Snapshot the engine-bound version/digest (engine may have
+			// lazy-backfilled the digest under lock).
+			p.BeneficiaryVersion = riskRes.BeneficiaryVersion
+			p.DestinationDigest = riskRes.DestinationDigest
 		}
 		if err := s.repo.CreatePayout(ctx, tx, p); err != nil {
 			return err
 		}
+		if riskRes != nil {
+			if lerr := s.riskSvc.LinkExecution(ctx, tx, riskRes.AssessmentID, p.ID.String()); lerr != nil {
+				return lerr
+			}
+		}
 		if _, err := s.wallets.DebitForPayout(ctx, tx, collectionWalletID, p.AmountKobo,
 			"payout_reserve:"+p.ID.String(), "Payout reserve "+p.Reference); err != nil {
 			if errors.Is(err, wallet.ErrInsufficientWalletBalance) || errors.Is(err, ledger.ErrInsufficientFunds) {
+				if s.riskSvc != nil {
+					_ = s.riskSvc.ReleaseInstance(ctx, tx, opInstance)
+				}
 				if ferr := fail("Insufficient wallet balance for this payout."); ferr != nil {
 					return ferr
 				}
@@ -664,12 +1120,28 @@ func (s *Service) processPayout(ctx context.Context, payoutID uuid.UUID, explici
 	if s.provider == nil && len(s.providers) == 0 {
 		return ErrProviderUnavailable
 	}
+	// Phase 20 quarantine (entry): block NEW submissions (intent absent or
+	// still 'created') while quarantined, before any state mutation.
+	// Already-submitted intents fall through to the verification-only
+	// reconcile paths below, which never submit a second transfer.
+	if s.recoveryGate != nil {
+		var intentState string
+		err := s.db.Pool.QueryRow(ctx, `SELECT state FROM payment_intents WHERE payout_id = $1`, payoutID).Scan(&intentState)
+		if errors.Is(err, pgx.ErrNoRows) || intentState == IntentCreated {
+			if err := s.requireRecoveryCleared(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	if s.routerEnabled() {
 		return s.processPayoutRouted(ctx, payoutID, explicitRetry)
 	}
 
 	var intent *PaymentIntent
 	err := s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
@@ -696,6 +1168,9 @@ func (s *Service) processPayout(ctx context.Context, payoutID uuid.UUID, explici
 
 	var attempt *PaymentAttempt
 	err = s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
@@ -708,8 +1183,32 @@ func (s *Service) processPayout(ctx context.Context, payoutID uuid.UUID, explici
 		if intent.State != IntentCreated {
 			return nil // another actor already submitted; only verify
 		}
+		// Phase 20 quarantine: the submission linearization point. While
+		// quarantined the tx aborts before attempt creation — no provider
+		// call, no new reservation state beyond the pre-existing intent.
+		// The boundary advisory lock serializes against a concurrent
+		// quarantine activation (final acceptance §D races 1–3).
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := s.requireOwnershipTier(ctx, tx, p.UserID); err != nil {
 			return err
+		}
+		// Phase 16 submission-time reassessment (§C): final durable
+		// authorization check inside the tx whose commit persists the
+		// intent transition to submitted (the linearization point),
+		// immediately before external submission. No tx is held across
+		// the provider call (call happens after this commits).
+		if blocked, rerr := s.reassessForSubmission(ctx, tx, p, p.Provider); rerr != nil {
+			return rerr
+		} else if blocked {
+			if ferr := s.failPayoutTx(ctx, tx, p, "Risk reassessment blocked provider submission."); ferr != nil {
+				return ferr
+			}
+			if terr := s.transitionIntent(ctx, tx, intent, IntentFailed, "worker", "risk reassessment blocked submission"); terr != nil {
+				return terr
+			}
+			return nil // attempt stays nil: caller reconciles terminal intent; provider never called
 		}
 		n, err := s.repo.NextAttemptNo(ctx, tx, intent.ID)
 		if err != nil {
@@ -741,6 +1240,23 @@ func (s *Service) processPayout(ctx context.Context, payoutID uuid.UUID, explici
 	}
 	if attempt == nil {
 		return s.reconcileIntent(ctx, intent)
+	}
+
+	// Final acceptance §D race 3/4 narrowing (mirrors the routed path):
+	// re-validate durable worker authority AND quarantine in a short
+	// fence transaction immediately before the external call. The
+	// attempt already persisted above is preserved; if quarantine
+	// activated after attempt creation, no provider call is issued and
+	// the submitted intent reconciles after clearance. The fence commit
+	// is the linearization point: a request already issued after it
+	// cannot be retracted and settles (or is held) via verification.
+	if ferr := s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
+		return s.requireRecoveryClearedTx(ctx, tx)
+	}); ferr != nil {
+		return ferr
 	}
 
 	p, err := s.repo.GetByID(ctx, s.db.Pool, payoutID)
@@ -777,8 +1293,33 @@ func (s *Service) processPayout(ctx context.Context, payoutID uuid.UUID, explici
 	return s.applyTransferStatus(ctx, intent.ID, transfer, "worker")
 }
 
+// hasOpenWebhookConflict reports an unresolved Phase 17 payload
+// conflict related to this payout (by id or by provider reference
+// embedded in the conflicting event identity).
+func (s *Service) hasOpenWebhookConflict(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, p *Payout) bool {
+	var exists bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM financial_discrepancies
+		WHERE kind='webhook_payload_mismatch' AND status IN ('open','acknowledged')
+		  AND (entity_id=$1 OR reference LIKE '%'||$2||'%'))`, p.ID.String(), p.Reference).Scan(&exists)
+	return err == nil && exists
+}
+
 func (s *Service) completePayout(ctx context.Context, payoutID uuid.UUID, transferCode, providerRef *string, actor string) error {
 	return s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
+		// Final acceptance §D: settlement is a financial mutation, held
+		// during quarantine (reservation preserved; evidence already
+		// recorded by the caller reconciles after clearance). The
+		// conflicting-evidence discrepancy paths below are unreachable
+		// while quarantined — callers record discrepancies before this
+		// boundary (webhook amount/superseded paths).
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
@@ -789,6 +1330,14 @@ func (s *Service) completePayout(ctx context.Context, payoutID uuid.UUID, transf
 		intent, err := s.repo.GetIntentByPayoutForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
+		}
+		if actor == "webhook" && s.hasOpenWebhookConflict(ctx, tx, p) {
+			// §F containment: unresolved conflicting webhook evidence
+			// quarantines webhook-driven settlement; independent
+			// API verification (worker/reconcile actors) remains the
+			// resolution path.
+			return s.repo.AppendIntentEvent(ctx, tx, intent.ID, intent.CurrentAttemptID, intent.State, intent.State,
+				actor, "webhook conflict open; settlement quarantined pending reconciliation")
 		}
 		if p.Status == StatusSuccess && intent.State == IntentSucceeded {
 			return nil
@@ -816,6 +1365,11 @@ func (s *Service) completePayout(ctx context.Context, payoutID uuid.UUID, transf
 			if _, err := s.wallets.SettlePayout(ctx, tx, p.AmountKobo,
 				"payout_settle:"+p.ID.String(), "Payout settlement "+p.Reference); err != nil {
 				return err
+			}
+			if s.riskSvc != nil {
+				if err := s.riskSvc.ConsumeForPayout(ctx, tx, p.ID, p.AllocationID); err != nil {
+					return err
+				}
 			}
 			if err := s.repo.SetStatus(ctx, tx, payoutID, StatusSuccess, transferCode, providerRef, nil); err != nil {
 				return err
@@ -850,6 +1404,15 @@ func (s *Service) restoreProvenanceForPayout(ctx context.Context, tx pgx.Tx, pay
 
 func (s *Service) failPayout(ctx context.Context, payoutID uuid.UUID, reason, actor string) error {
 	return s.db.RetryTx(ctx, pgx.TxOptions{}, 3, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
+		// Final acceptance §D: automatic release during quarantine is a
+		// financial mutation and is held (funds stay reserved) until
+		// clearance; provider evidence is re-verified afterwards.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
@@ -860,6 +1423,10 @@ func (s *Service) failPayout(ctx context.Context, payoutID uuid.UUID, reason, ac
 		intent, err := s.repo.GetIntentByPayoutForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
+		}
+		if actor == "webhook" && s.hasOpenWebhookConflict(ctx, tx, p) {
+			return s.repo.AppendIntentEvent(ctx, tx, intent.ID, intent.CurrentAttemptID, intent.State, intent.State,
+				actor, "webhook conflict open; failure/release quarantined pending reconciliation")
 		}
 		if p.Status == StatusFailed {
 			return s.transitionIntent(ctx, tx, intent, IntentFailed, actor, "duplicate failure confirmation")
@@ -876,6 +1443,11 @@ func (s *Service) failPayout(ctx context.Context, payoutID uuid.UUID, reason, ac
 		if _, err := s.wallets.ReversePayout(ctx, tx, collection.ID, p.AmountKobo,
 			"payout_reversal:"+p.ID.String(), "Payout failed "+p.Reference); err != nil {
 			return err
+		}
+		if s.riskSvc != nil {
+			if err := s.riskSvc.ReleaseForPayout(ctx, tx, p.ID, p.AllocationID); err != nil {
+				return err
+			}
 		}
 		if err := s.restoreProvenanceForPayout(ctx, tx, p); err != nil {
 			return err
@@ -946,11 +1518,85 @@ func (s *Service) reconsumeRestoredProvenance(ctx context.Context, tx pgx.Tx, p 
 }
 
 // RetryPayout re-reserves funds for a failed payout and enqueues a new attempt.
+// RetryBlockReason reports why a retry would be refused (not-found,
+// not-retryable, contradictory evidence) without mutating anything or
+// consuming approval evidence. Used by the HTTP handler's no-intent path.
+func (s *Service) RetryBlockReason(ctx context.Context, userID, payoutID uuid.UUID) error {
+	// Final acceptance §D: retry is financial execution (re-reservation).
+	if err := s.requireRecoveryCleared(ctx); err != nil {
+		return err
+	}
+	p, err := s.repo.GetByID(ctx, s.db.Pool, payoutID)
+	if err != nil || p.UserID != userID {
+		return ErrPayoutNotFound
+	}
+	if p.Status != StatusFailed {
+		return ErrPayoutNotRetryable
+	}
+	var contradictory bool
+	if err := s.db.Pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM financial_discrepancies
+		WHERE ((kind = 'late_event_after_failover' AND entity_id = $1)
+			  OR (kind = 'webhook_payload_mismatch' AND (entity_id = $1 OR reference LIKE '%'||$2||'%')))
+		  AND status IN ('open', 'acknowledged'))`, p.ID.String(), p.Reference).Scan(&contradictory); err == nil && contradictory {
+		return ErrContradictoryEvidence
+	}
+	return nil
+}
+
+// RetryPayoutWithApproval is RetryPayout gated by a consumed
+// payout.retry.highrisk intent inside the same transaction (Phase 14).
+// SetStepUpVerifier wires Phase 15 execution evidence (app wiring).
+func (s *Service) SetStepUpVerifier(v approvals.StepUpVerifier, requiredDefault bool) {
+	s.approvalsSvc.SetStepUp(v)
+	s.approvalsSvc.SetStepUpRequiredDefault(requiredDefault)
+}
+
+func (s *Service) RetryPayoutWithApproval(ctx context.Context, userID, payoutID, intentID uuid.UUID) (*Payout, error) {
+	return s.retryPayoutWithApproval(ctx, userID, payoutID, intentID, nil)
+}
+
+// RetryPayoutWithApprovalSession is RetryPayoutWithApproval with the
+// executor's session for execution-bound step-up evidence.
+func (s *Service) RetryPayoutWithApprovalSession(ctx context.Context, userID, payoutID, intentID uuid.UUID, sessionID *uuid.UUID) (*Payout, error) {
+	return s.retryPayoutWithApproval(ctx, userID, payoutID, intentID, sessionID)
+}
+
+func (s *Service) retryPayoutWithApproval(ctx context.Context, userID, payoutID, intentID uuid.UUID, sessionID *uuid.UUID) (*Payout, error) {
+	return s.retryPayout(ctx, userID, payoutID, &intentID, sessionID, "")
+}
+
+// RetryPayoutWithApprovalRisk is RetryPayoutWithApproval with the
+// Phase 16 device signal context.
+func (s *Service) RetryPayoutWithApprovalRisk(ctx context.Context, userID, payoutID, intentID uuid.UUID, sessionID *uuid.UUID, deviceRaw string) (*Payout, error) {
+	return s.retryPayout(ctx, userID, payoutID, &intentID, sessionID, deviceRaw)
+}
+
 func (s *Service) RetryPayout(ctx context.Context, userID, payoutID uuid.UUID) (*Payout, error) {
+	return s.retryPayout(ctx, userID, payoutID, nil, nil, "")
+}
+
+func (s *Service) retryPayout(ctx context.Context, userID, payoutID uuid.UUID, intentID *uuid.UUID, sessionID *uuid.UUID, deviceRaw string) (*Payout, error) {
 	var out *Payout
 	err := s.db.RetryTx(ctx, pgx.TxOptions{}, 3, func(tx pgx.Tx) error {
-		// Lock first, then check state: a concurrent retry may have already
-		// re-reserved the funds between an unlocked read and this transaction.
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
+		// Final acceptance §D (confirmed bypass in the Phase 20 report):
+		// retry re-reserves funds, consumes approval/step-up evidence and
+		// resets the intent. It is financial execution and was previously
+		// ungated at the service layer — now linearized in-tx BEFORE any
+		// assessment consumption or debit, so a quarantined retry burns
+		// no approval evidence and reserves nothing.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
+		// Phase 14 conditional approval §2: shared service boundary.
+		// Refusal checks run FIRST (no approval burned on refusals);
+		// the intent is consumed only once retryability is proven,
+		// immediately before any debit. Every caller (HTTP, worker,
+		// tests, future services) must present a valid intent — there
+		// is no trusted bypass flag.
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil || p.UserID != userID {
 			return ErrPayoutNotFound
@@ -968,9 +1614,44 @@ func (s *Service) RetryPayout(ctx context.Context, userID, payoutID uuid.UUID) (
 		var contradictory bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS(
 			SELECT 1 FROM financial_discrepancies
-			WHERE kind = 'late_event_after_failover' AND entity_id = $1
-			  AND status IN ('open', 'acknowledged'))`, p.ID.String()).Scan(&contradictory); err == nil && contradictory {
+			WHERE ((kind = 'late_event_after_failover' AND entity_id = $1)
+			  OR (kind = 'webhook_payload_mismatch' AND (entity_id = $1 OR reference LIKE '%'||$2||'%')))
+			  AND status IN ('open', 'acknowledged'))`, p.ID.String(), p.Reference).Scan(&contradictory); err == nil && contradictory {
 			return ErrContradictoryEvidence
+		}
+		// Phase 16: assess BEFORE consuming the approval intent /
+		// step-up evidence (risk refusals never burn evidence). The
+		// collection wallet is locked first to preserve the global
+		// lock order (wallet -> beneficiary -> assessment/reservation).
+		var riskRes *risk.Result
+		if s.riskSvc != nil {
+			preCollection, cerr := s.wallets.CollectionWalletForUpdate(ctx, tx, userID)
+			if cerr != nil {
+				return cerr
+			}
+			res, rerr := s.riskSvc.Assess(ctx, tx, risk.OpInput{
+				OperationType: risk.OpPayoutRetry, OperationID: payoutID.String(),
+				OperationInstance: "retry:" + payoutID.String(),
+				UserID:            userID, SessionID: sessionID, WalletID: &preCollection.ID, BeneficiaryID: &p.BeneficiaryID,
+				AmountKobo: p.AmountKobo, DeviceRaw: deviceRaw, RequireTier2: true,
+				CheckContradictory: true, ReserveVelocity: true,
+			})
+			if rerr != nil {
+				return rerr
+			}
+			riskRes = res
+			if !res.Allowed() {
+				if res.EffectiveDecision == risk.DecisionBlock {
+					return ErrRiskBlocked
+				}
+				return ErrRiskHold
+			}
+		}
+		if intentID == nil {
+			return ErrApprovalRequired
+		}
+		if err := s.approvalsSvc.ConsumeForOperationX(ctx, tx, *intentID, "payout.retry.highrisk", payoutID.String(), userID, sessionID); err != nil {
+			return err
 		}
 		if err := s.requireOwnershipTier(ctx, tx, userID); err != nil {
 			return err
@@ -1010,6 +1691,17 @@ func (s *Service) RetryPayout(ctx context.Context, userID, payoutID uuid.UUID) (
 		if err := s.repo.SetStatus(ctx, tx, p.ID, StatusPending, nil, nil, nil); err != nil {
 			return err
 		}
+		if riskRes != nil {
+			if err := s.riskSvc.LinkExecution(ctx, tx, riskRes.AssessmentID, p.ID.String()); err != nil {
+				return err
+			}
+			// Refresh the destination snapshot for the new attempt
+			// (retry assessment bound the current beneficiary version).
+			if _, err := tx.Exec(ctx, `UPDATE payouts SET beneficiary_version=$2, destination_digest=$3 WHERE id=$1`,
+				p.ID, riskRes.BeneficiaryVersion, riskRes.DestinationDigest); err != nil {
+				return err
+			}
+		}
 		// Reopen the intent for a new attempt; attempt history is preserved.
 		if err := s.repo.ResetIntentForRetry(ctx, tx, p.ID); err != nil {
 			return err
@@ -1046,6 +1738,15 @@ func (s *Service) HandleTransferEvent(ctx context.Context, reference, status, re
 // payout: a late success is recorded as a critical discrepancy for manual
 // review instead of being applied to the current attempt.
 func (s *Service) HandleTransferEventForProvider(ctx context.Context, provider, reference, status, reason string) error {
+	return s.HandleTransferEventChecked(ctx, provider, reference, status, reason, 0, false)
+}
+
+// HandleTransferEventChecked is HandleTransferEventForProvider with
+// canonical amount verification (Phase 17 §15): when the provider
+// event carries an amount, it must equal the payout amount exactly
+// (integer kobo) or the event is recorded as a discrepancy and never
+// settles, fails, or reverses the payout.
+func (s *Service) HandleTransferEventChecked(ctx context.Context, provider, reference, status, reason string, amountKobo int64, hasAmount bool) error {
 	// Authoritative ownership: the attempt row for (provider, reference).
 	attempt, aerr := s.repo.GetAttemptByReference(ctx, s.db.Pool, provider, reference)
 	var p *Payout
@@ -1097,6 +1798,32 @@ func (s *Service) HandleTransferEventForProvider(ctx context.Context, provider, 
 		*intent.CurrentAttemptID != attempt.ID {
 		return s.recordSupersededAttemptEvent(ctx, p, intent, attempt, provider, status)
 	}
+	if hasAmount && amountKobo != p.AmountKobo {
+		// Canonical evidence mismatch: never settle/release on a
+		// mismatched amount. Record and stop (provider may retry the
+		// correct event; reconciliation owns resolution).
+		_, _ = s.repo.InsertDiscrepancy(ctx, s.db.Pool, "transfer_amount_mismatch", "payout", p.ID.String(), reference,
+			"critical", "provider event amount does not match payout amount")
+		s.log.Error("transfer event amount mismatch; not applied", "payout_id", p.ID, "provider", provider)
+		return nil
+	}
+	// Phase 20 §D: webhook-driven SETTLEMENT (success/failed/reversed) is
+	// financial execution and is blocked by quarantine. Evidence recording
+	// above (mismatch discrepancies, superseded-attempt discrepancies) is
+	// inspection and remains allowed; blocked events are redeliverable /
+	// reconcilable after clearance. Verification-driven reconciliation of
+	// already-submitted intents remains evidence collection (provider
+	// VerifyTransfer reads, intent-event recording) but its settlement,
+	// release and reversal effects are held by the in-tx gate in
+	// completePayout/failPayout/reverseSuccessfulPayout (final acceptance
+	// §D: evidence collection is distinguished from settlement).
+	if err := s.requireRecoveryCleared(ctx); err != nil {
+		if errors.Is(err, recovery.ErrQuarantined) {
+			s.log.Warn("transfer event held by recovery quarantine", "payout_id", p.ID, "status", status)
+			return nil // hold: do not settle/release/reverse during quarantine
+		}
+		return err
+	}
 	switch status {
 	case "success":
 		return s.completePayout(ctx, p.ID, nil, nil, "webhook")
@@ -1138,6 +1865,14 @@ func (s *Service) recordSupersededAttemptEvent(ctx context.Context, p *Payout, i
 // transfer using reversal ledger entries, never destructive updates.
 func (s *Service) reverseSuccessfulPayout(ctx context.Context, payoutID uuid.UUID, reason, actor string) error {
 	return s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
+		// Final acceptance §D: reversal (ledger compensating posting +
+		// wallet re-credit) is held during quarantine like settlement.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
@@ -1148,6 +1883,10 @@ func (s *Service) reverseSuccessfulPayout(ctx context.Context, payoutID uuid.UUI
 		intent, err := s.repo.GetIntentByPayoutForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
+		}
+		if actor == "webhook" && s.hasOpenWebhookConflict(ctx, tx, p) {
+			return s.repo.AppendIntentEvent(ctx, tx, intent.ID, intent.CurrentAttemptID, intent.State, intent.State,
+				actor, "webhook conflict open; reversal quarantined pending reconciliation")
 		}
 		if p.Status != StatusSuccess {
 			if p.Status == StatusFailed || p.Status == StatusReversed {
@@ -1189,6 +1928,100 @@ func (s *Service) reverseSuccessfulPayout(ctx context.Context, payoutID uuid.UUI
 	})
 }
 
+// reassessForSubmission is the Phase 16 worker submission-time
+// authorization boundary (§C). It runs inside the transaction that
+// transitions the intent to submitted — the authorization
+// linearization point — and its assessment row is persisted before
+// any external provider call. It verifies: durable operation
+// identity + live velocity reservation (enforce mode), current
+// account/tier/prohibition state, beneficiary version/destination
+// snapshot integrity, provider disablement, contradictory evidence,
+// and (for engine-managed payouts) provenance consumption. Interactive
+// authentication is NOT re-required: step-up/cooling were satisfied
+// and consumed at initiation; the worker relies on durable evidence.
+// A blocked result must fail the payout in-tx (caller does) — never
+// submit. An error aborts the tx (job retry safe, nothing submitted).
+func (s *Service) reassessForSubmission(ctx context.Context, tx pgx.Tx, p *Payout, provider string) (bool, error) {
+	if s.riskSvc == nil {
+		return false, nil
+	}
+	if _, err := s.riskSvc.ExpireStale(ctx, tx); err != nil {
+		return false, err
+	}
+	// Locate the creation authorization by execution linkage.
+	var inst string
+	var creationAssessment uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT operation_instance, id FROM risk_assessments
+		WHERE execution_link=$1 AND operation_type IN ('payout_create','payout_retry')
+		ORDER BY created_at DESC LIMIT 1`, p.ID.String()).Scan(&inst, &creationAssessment)
+	engineManaged := err == nil && inst != ""
+	if !engineManaged {
+		inst = "payout:" + p.AllocationID.String()
+	}
+	// Beneficiary snapshot integrity (Phase 18 acceptance F:
+	// advisory shared lock on 'beneficiary:<id>' — worker role lacks
+	// UPDATE on beneficiaries by design. Version/recipient
+	// comparison below plus Assess binding in this tx bind state.)
+	var benVersion int
+	var benRecipient *string
+	var benDeleted bool
+	if _, lerr := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtextextended('beneficiary:' || $1::text, 0))`, p.BeneficiaryID); lerr != nil {
+		return false, database.MapError(lerr)
+	}
+	if berr := tx.QueryRow(ctx, `SELECT destination_version, recipient_code, deleted_at IS NOT NULL
+		FROM beneficiaries WHERE id=$1`, p.BeneficiaryID).Scan(&benVersion, &benRecipient, &benDeleted); berr != nil {
+		return true, nil // beneficiary gone: fail closed
+	}
+	if benDeleted {
+		return true, nil
+	}
+	if p.BeneficiaryVersion > 0 && benVersion != p.BeneficiaryVersion {
+		return true, nil // destination materially changed since authorization
+	}
+	if benRecipient == nil || *benRecipient != p.RecipientCode {
+		return true, nil // recipient substituted since authorization
+	}
+	// Provenance consumption must exist for engine-managed payouts.
+	if engineManaged && s.salaryID != nil && p.ExecutionID != uuid.Nil {
+		var exists bool
+		if perr := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM provenance_entries WHERE reference LIKE $1)`,
+			"consume:exec:"+p.ExecutionID.String()+"%").Scan(&exists); perr != nil {
+			return false, perr
+		}
+		if !exists {
+			return true, nil
+		}
+	}
+	res, err := s.riskSvc.Assess(ctx, tx, risk.OpInput{
+		OperationType: risk.OpPayoutSubmit, OperationID: p.ID.String(),
+		OperationInstance: inst,
+		UserID:            p.UserID, BeneficiaryID: &p.BeneficiaryID,
+		AmountKobo: p.AmountKobo, Provider: provider,
+		RequireTier2: true, CheckContradictory: true,
+		SubmissionCheck: true, ExcludeInstance: inst, ReserveVelocity: false,
+	})
+	if err != nil {
+		return false, err
+	}
+	if !res.Allowed() {
+		return true, nil
+	}
+	if err := s.riskSvc.LinkExecution(ctx, tx, res.AssessmentID, p.ID.String()); err != nil {
+		return false, err
+	}
+	if res.PolicyMode == "enforce" {
+		var live bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM velocity_reservations
+			WHERE operation_instance=$1 AND state IN ('reserved','consumed'))`, inst).Scan(&live); err != nil {
+			return false, err
+		}
+		if !live {
+			return true, nil // durable velocity authorization lapsed/released
+		}
+	}
+	return false, nil
+}
+
 func (s *Service) failPayoutTx(ctx context.Context, tx pgx.Tx, p *Payout, reason string) error {
 	if p.Status == StatusFailed {
 		return nil
@@ -1200,6 +2033,11 @@ func (s *Service) failPayoutTx(ctx context.Context, tx pgx.Tx, p *Payout, reason
 	if _, err := s.wallets.ReversePayout(ctx, tx, collection.ID, p.AmountKobo,
 		"payout_reversal:"+p.ID.String(), "Payout failed "+p.Reference); err != nil {
 		return err
+	}
+	if s.riskSvc != nil {
+		if err := s.riskSvc.ReleaseForPayout(ctx, tx, p.ID, p.AllocationID); err != nil {
+			return err
+		}
 	}
 	if err := s.restoreProvenanceForPayout(ctx, tx, p); err != nil {
 		return err

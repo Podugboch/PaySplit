@@ -278,7 +278,7 @@ func (c *BytidClient) doOnce(ctx context.Context, method, path string, payload [
 	if payload != nil {
 		bodyReader = bytes.NewReader(payload)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader) // #nosec G704 -- baseURL is operator config validated at startup (prod HTTPS + host allowlist + safe dialer, Phase 17)
 	if err != nil {
 		return fmt.Errorf("bytid: build request: %w", err), false
 	}
@@ -289,7 +289,7 @@ func (c *BytidClient) doOnce(ctx context.Context, method, path string, payload [
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.http.Do(req) // #nosec G704 -- see NewRequestWithContext justification above; client is the production-hardened provider client
 	if err != nil {
 		// Never wrap the underlying *url.Error: it embeds the request URL.
 		// (Bytid identity numbers travel in the JSON body, but keep the same

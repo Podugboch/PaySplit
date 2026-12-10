@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -51,8 +52,16 @@ func New(pool *pgxpool.Pool, webhookURL string, log *slog.Logger) *Store {
 	return &Store{
 		pool:       pool,
 		webhookURL: webhookURL,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
-		log:        log,
+		// Final acceptance §I: never follow redirects on the operator
+		// webhook URL (a redirect could bounce alert payloads to an
+		// unapproved destination); timeout bounds the dispatch.
+		httpClient: &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		log: log,
 	}
 }
 
@@ -104,7 +113,7 @@ func (s *Store) dispatch(ctx context.Context, kind, severity, entity, message st
 		s.log.Error("ops_alert_dispatch_failed", "kind", kind, "error", err)
 		return
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode >= 300 {
 		s.log.Error("ops_alert_dispatch_failed", "kind", kind, "status", resp.StatusCode)
 	}
@@ -117,6 +126,20 @@ func (s *Store) ResolveByKindEntity(ctx context.Context, kind, entity, actor str
 		SET status='resolved', resolved_at=now(), resolved_by=$3, updated_at=now()
 		WHERE kind=$1 AND entity=$2 AND status='open'`, kind, entity, actor)
 	return err
+}
+
+// dbPool exposes the pool for PrivilegedTx wiring (Phase 13).
+func (s *Store) db() *database.DB { return database.WrapPool(s.pool) }
+
+// ResolveTx marks one alert resolved inside tx (admin action).
+func (s *Store) ResolveTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, actor string) (bool, error) {
+	tag, err := tx.Exec(ctx, `UPDATE operational_alerts
+		SET status='resolved', resolved_at=now(), resolved_by=$2, updated_at=now()
+		WHERE id=$1 AND status='open'`, id, actor)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // Resolve marks one alert resolved by id (admin action).

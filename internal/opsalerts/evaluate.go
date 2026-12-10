@@ -14,6 +14,23 @@ type Snapshot struct {
 	FundingAgeSeconds       map[string]*float64 // provider -> snapshot age (nil = unknown)
 	SecondaryFundingChecked bool                // only alert on funding when checked (routing enabled)
 	ProvenanceDriftUsers    int                 // users with provenance reconciliation drift (Phase 10C.5)
+	// Phase 20 recovery monitoring (nil = not configured/unknown).
+	BackupConfigured    bool
+	BackupAgeSeconds    *float64 // authenticated age of newest VALID backup manifest; nil if none valid
+	BackupStale         bool     // producer-side: age exceeds configured BACKUP_MAX_AGE
+	BackupInvalid       bool     // newest backup failed manifest/artifact verification
+	AnchorConfigured    bool
+	AnchorLagSeconds    *float64 // now - latest checkpoint timestamp; nil with configured=true means none/invalid
+	AnchorLagStale      bool     // producer-side: lag exceeds configured AUDIT_ANCHOR_MAX_LAG
+	AnchorInvalid       bool     // checkpoint chain/signature verification failed
+	RecoveryQuarantined bool
+}
+
+func backupStaleMsg(snap Snapshot) string {
+	if snap.BackupAgeSeconds == nil {
+		return "no backup manifest found in BACKUP_DIR"
+	}
+	return fmt.Sprintf("newest backup manifest age %.0fs exceeds configured BACKUP_MAX_AGE", *snap.BackupAgeSeconds)
 }
 
 type condition struct {
@@ -120,6 +137,36 @@ func (s *Store) conditions(ctx context.Context, snap Snapshot) ([]condition, err
 	}
 	add("webhook_failures", "warning", "webhooks", whFail > webhookFailuresPerHour, "%d webhook failures in the last hour", whFail)
 
+	// Phase 17: conflicting webhook evidence + signature-rejection spikes.
+	var whConflict int64
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM financial_discrepancies
+		WHERE status='open' AND kind IN ('webhook_payload_mismatch','transfer_amount_mismatch')`).Scan(&whConflict); err != nil {
+		return nil, err
+	}
+	add("webhook_conflicts", "critical", "webhook_events", whConflict > 0, "%d open webhook conflict discrepancies", whConflict)
+
+	var sigReject int64
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_events
+		WHERE action='webhook.signature_rejected' AND occurred_at > now() - interval '1 hour'`).Scan(&sigReject); err != nil {
+		return nil, err
+	}
+	add("webhook_signature_rejections", "warning", "webhooks", sigReject >= 10, "%d webhook signature rejections in the last hour", sigReject)
+
+	// Phase 18: integrity-monitor drift + stale-worker fencing refusals.
+	var drift int64
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM financial_discrepancies
+		WHERE status='open' AND kind IN ('ledger_account_drift','wallet_ledger_drift','ledger_unbalanced','provenance_drift','audit_chain_broken','reservation_without_posting','reservation_amount_mismatch','orphan_reversal','attempt_inconsistency')`).Scan(&drift); err != nil {
+		return nil, err
+	}
+	add("financial_integrity_drift", "critical", "integrity_monitor", drift > 0, "%d open financial integrity drift discrepancies", drift)
+
+	var leaseLost int64
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM audit_events
+		WHERE action='worker.lease_lost' AND occurred_at > now() - interval '1 hour'`).Scan(&leaseLost); err != nil {
+		return nil, err
+	}
+	add("worker_lease_losses", "warning", "workers", leaseLost >= 10, "%d worker lease losses in the last hour", leaseLost)
+
 	// Latest reconciliation run per kind failed.
 	rows, err := s.pool.Query(ctx, `SELECT DISTINCT ON (kind) kind, status FROM reconciliation_runs ORDER BY kind, started_at DESC`)
 	if err != nil {
@@ -142,6 +189,25 @@ func (s *Store) conditions(ctx context.Context, snap Snapshot) ([]condition, err
 		failed := latest[kind] == "failed"
 		add("reconciliation_failure", "critical", "reconciliation:"+kind, failed, "latest %s reconciliation run failed", kind)
 	}
+
+	// Phase 20: backup freshness, audit anchor lag/validity, quarantine.
+	if snap.BackupConfigured {
+		// Threshold comparison lives in the config-aware snapshot producer.
+		// Freshness is authenticated (verified manifest created_at), never
+		// file mtime: an invalid newest backup is its own critical alert.
+		add("backup_invalid", "critical", "backups", snap.BackupInvalid,
+			"newest backup failed signed-manifest/artifact verification")
+		add("backup_stale", "critical", "backups", snap.BackupAgeSeconds == nil || snap.BackupStale, "%s", backupStaleMsg(snap))
+	}
+	if snap.AnchorConfigured {
+		add("audit_anchor_invalid", "critical", "audit_anchor", snap.AnchorInvalid,
+			"audit anchor verification failed (signature, linkage, environment, or DB-head mismatch)")
+		lagBad := !snap.AnchorInvalid && (snap.AnchorLagSeconds == nil || snap.AnchorLagStale)
+		add("audit_anchor_lag", "critical", "audit_anchor", lagBad,
+			"audit anchor stale or missing beyond configured maximum lag")
+	}
+	add("recovery_quarantine", "warning", "recovery_state", snap.RecoveryQuarantined,
+		"database is in recovery quarantine: financial execution suspended pending verified clearance")
 
 	// Provider funding freshness (only when the caller checks it, i.e.
 	// routing/failover is enabled — unknown funding otherwise is normal).

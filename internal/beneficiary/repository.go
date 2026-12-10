@@ -15,12 +15,14 @@ type Repository struct{}
 func NewRepository() *Repository { return &Repository{} }
 
 const columns = `id, user_id, name, bank_code, bank_name, account_number, account_name,
-	recipient_code, status, created_at, updated_at, deleted_at`
+	recipient_code, status, created_at, updated_at, deleted_at,
+	first_seen_at, destination_version, destination_changed_at, destination_digest`
 
 func scan(row pgx.Row) (*Beneficiary, error) {
 	var b Beneficiary
 	err := row.Scan(&b.ID, &b.UserID, &b.Name, &b.BankCode, &b.BankName, &b.AccountNumber,
-		&b.AccountName, &b.RecipientCode, &b.Status, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt)
+		&b.AccountName, &b.RecipientCode, &b.Status, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
+		&b.FirstSeenAt, &b.DestinationVersion, &b.DestinationChangedAt, &b.DestinationDigest)
 	if err != nil {
 		return nil, database.MapError(err)
 	}
@@ -29,12 +31,17 @@ func scan(row pgx.Row) (*Beneficiary, error) {
 
 // Create inserts a beneficiary.
 func (r *Repository) Create(ctx context.Context, q database.Querier, b *Beneficiary) error {
+	if b.DestinationVersion < 1 {
+		b.DestinationVersion = 1
+	}
 	err := q.QueryRow(ctx, `INSERT INTO beneficiaries
-		(user_id, name, bank_code, bank_name, account_number, account_name, recipient_code, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-		RETURNING id, created_at, updated_at`,
-		b.UserID, b.Name, b.BankCode, b.BankName, b.AccountNumber, b.AccountName, b.RecipientCode, b.Status).
-		Scan(&b.ID, &b.CreatedAt, &b.UpdatedAt)
+		(user_id, name, bank_code, bank_name, account_number, account_name, recipient_code, status,
+		 first_seen_at, destination_version, destination_changed_at, destination_digest)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), $9, $10, $11)
+		RETURNING id, created_at, updated_at, first_seen_at`,
+		b.UserID, b.Name, b.BankCode, b.BankName, b.AccountNumber, b.AccountName, b.RecipientCode, b.Status,
+		b.DestinationVersion, b.DestinationChangedAt, b.DestinationDigest).
+		Scan(&b.ID, &b.CreatedAt, &b.UpdatedAt, &b.FirstSeenAt)
 	return database.MapError(err)
 }
 
@@ -73,10 +80,12 @@ func (r *Repository) List(ctx context.Context, q database.Querier, userID uuid.U
 func (r *Repository) Update(ctx context.Context, q database.Querier, b *Beneficiary) (*Beneficiary, error) {
 	return scan(q.QueryRow(ctx, `UPDATE beneficiaries
 		SET name = $3, bank_code = $4, bank_name = $5, account_number = $6,
-		    account_name = $7, recipient_code = $8, status = $9, updated_at = now()
+		    account_name = $7, recipient_code = $8, status = $9, updated_at = now(),
+		    destination_version = $10, destination_changed_at = $11, destination_digest = $12
 		WHERE id = $1 AND user_id = $2 AND deleted_at IS NULL
 		RETURNING `+columns,
-		b.ID, b.UserID, b.Name, b.BankCode, b.BankName, b.AccountNumber, b.AccountName, b.RecipientCode, b.Status))
+		b.ID, b.UserID, b.Name, b.BankCode, b.BankName, b.AccountNumber, b.AccountName, b.RecipientCode, b.Status,
+		b.DestinationVersion, b.DestinationChangedAt, b.DestinationDigest))
 }
 
 // SoftDelete archives a beneficiary.

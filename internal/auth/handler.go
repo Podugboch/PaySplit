@@ -84,9 +84,25 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		httpx.Validation(w, map[string]string{"email": "Email and password are required."})
 		return
 	}
-	pair, err := h.svc.Login(r.Context(), req.Email, req.Password, r.UserAgent(), middleware.ClientIP(r))
+	loginCtx := r.Context()
+	if c, cerr := r.Cookie("paysplit_device"); cerr == nil {
+		loginCtx = WithDeviceRaw(loginCtx, c.Value)
+	}
+	pair, preauth, purpose, err := h.svc.LoginOrMFA(loginCtx, req.Email, req.Password, r.UserAgent(), middleware.ClientIP(r))
 	if err != nil {
 		h.writeErr(w, err)
+		return
+	}
+	if pair != nil && pair.DeviceRaw != "" {
+		http.SetCookie(w, &http.Cookie{ // #nosec G124 -- device-signal cookie only (not a session credential): HttpOnly+SameSite set, Secure follows process TLS termination; trusted-proxy Secure derivation tracked as residual R-63
+			Name: "paysplit_device", Value: pair.DeviceRaw, Path: "/", HttpOnly: true,
+			Secure: r.TLS != nil, SameSite: http.SameSiteLaxMode, MaxAge: 365 * 24 * 3600,
+		})
+	}
+	if preauth != "" {
+		httpx.JSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+			"mfa_required": true, "challenge": preauth, "purpose": purpose, "ttl_seconds": 300,
+		}})
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"data": pair})

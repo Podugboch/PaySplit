@@ -8,6 +8,7 @@ import (
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/httpx"
 	"github.com/Podugboch/PaySplit/internal/middleware"
+	"github.com/Podugboch/PaySplit/internal/recovery"
 	"github.com/Podugboch/PaySplit/internal/salaryid"
 	"github.com/Podugboch/PaySplit/internal/wallet"
 	"github.com/go-chi/chi/v5"
@@ -18,6 +19,7 @@ import (
 // implemented by the payout service to avoid a split<->payout import cycle.
 type ManualExecutor interface {
 	ExecuteManual(ctx context.Context, userID uuid.UUID, amountKobo int64, sel salaryid.ManualSelection) (*Execution, error)
+	ExecuteManualWithRisk(ctx context.Context, userID uuid.UUID, amountKobo int64, sel salaryid.ManualSelection, sessionID *uuid.UUID, deviceRaw string, operationInstance string) (*Execution, error)
 }
 
 // Handler exposes split rule and execution endpoints.
@@ -167,6 +169,11 @@ type executeRequest struct {
 	AmountKobo      int64      `json:"amount_kobo"`
 	SalaryDepositID *uuid.UUID `json:"salary_deposit_id"`
 	PayrollSourceID *uuid.UUID `json:"payroll_source_id"`
+	// RiskOperationInstance is the client-supplied durable identity of
+	// the intended payment: reuse the same value when legitimately
+	// re-executing a held leg after step-up/review; distinct payments
+	// must supply distinct values (Phase 16 §A).
+	RiskOperationInstance string `json:"risk_operation_instance"`
 }
 
 func (h *Handler) execute(w http.ResponseWriter, r *http.Request) {
@@ -183,8 +190,17 @@ func (h *Handler) execute(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusServiceUnavailable, "execution_unavailable", "Manual execution is unavailable.")
 		return
 	}
-	exec, err := h.manual.ExecuteManual(r.Context(), middleware.UserID(r.Context()), req.AmountKobo,
-		salaryid.ManualSelection{DepositID: req.SalaryDepositID, PayrollSourceID: req.PayrollSourceID})
+	var sidp *uuid.UUID
+	if pr, ok := middleware.PrincipalFrom(r.Context()); ok && pr.SessionID != uuid.Nil {
+		s := pr.SessionID
+		sidp = &s
+	}
+	deviceRaw := ""
+	if c, cerr := r.Cookie("paysplit_device"); cerr == nil {
+		deviceRaw = c.Value
+	}
+	exec, err := h.manual.ExecuteManualWithRisk(r.Context(), middleware.UserID(r.Context()), req.AmountKobo,
+		salaryid.ManualSelection{DepositID: req.SalaryDepositID, PayrollSourceID: req.PayrollSourceID}, sidp, deviceRaw, req.RiskOperationInstance)
 	if err != nil {
 		writeSplitErr(w, err)
 		return
@@ -241,6 +257,10 @@ func writeSplitErr(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusUnprocessableEntity, "invalid_amount", "The amount must be positive.")
 	case errors.Is(err, ErrInsufficientFunds):
 		httpx.Error(w, http.StatusUnprocessableEntity, "split_insufficient_funds", "Your fixed rules exceed the incoming amount.")
+	case errors.Is(err, ErrRiskHoldWhole):
+		httpx.Error(w, http.StatusConflict, "risk_hold", "This distribution is on hold pending verification of a payout destination. No funds were distributed.")
+	case errors.Is(err, ErrRiskHeldDeposit):
+		httpx.Error(w, http.StatusConflict, "risk_hold", "This distribution is restricted pending independent review. No funds were distributed.")
 	case errors.Is(err, wallet.ErrInsufficientWalletBalance):
 		httpx.Error(w, http.StatusUnprocessableEntity, "insufficient_funds", "Insufficient collection wallet balance.")
 	case errors.Is(err, salaryid.ErrOwnership), errors.Is(err, salaryid.ErrPayrollSourceNotFound), errors.Is(err, salaryid.ErrDepositNotFound):
@@ -251,6 +271,8 @@ func writeSplitErr(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusUnprocessableEntity, "insufficient_funds", "Insufficient funds in the selected scope.")
 	case errors.Is(err, database.ErrConflict):
 		httpx.Error(w, http.StatusConflict, "duplicate", "This operation was already processed.")
+	case errors.Is(err, recovery.ErrQuarantined):
+		httpx.Error(w, http.StatusServiceUnavailable, "recovery_quarantine", "Financial execution is suspended pending verified recovery clearance.")
 	default:
 		httpx.Error(w, http.StatusInternalServerError, "internal_error", "An unexpected error occurred.")
 	}

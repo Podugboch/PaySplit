@@ -2,33 +2,70 @@ package kyc
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/Podugboch/PaySplit/internal/database"
+	"github.com/Podugboch/PaySplit/internal/dataprotection"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
 
 // Repository persists KYC verification attempts.
-type Repository struct{}
+type Repository struct {
+	cipher *dataprotection.Cipher
+}
 
-// NewRepository returns a KYC repository.
+// NewRepository returns a KYC repository (legacy plaintext demographics).
 func NewRepository() *Repository { return &Repository{} }
+
+// NewRepositoryWithCipher returns a repository that stores verified
+// demographics encrypted (Phase 12) and decrypts them on read.
+func NewRepositoryWithCipher(c *dataprotection.Cipher) *Repository { return &Repository{cipher: c} }
+
+const demographicsPurpose = "kyc_demographics"
 
 const verificationColumns = `id, user_id, provider, id_type, identifier_masked, status,
 	provider_reference, provider_verification_id, face_match_status, liveness_status,
 	tier_awarded, failure_reason, metadata, created_at, updated_at,
-	identifier_fingerprint, verified_first_name, verified_last_name, verified_dob`
+	identifier_fingerprint, verified_first_name, verified_last_name, verified_dob,
+	verified_first_name_cipher, verified_last_name_cipher, verified_dob_cipher`
 
-func scanVerification(row pgx.Row) (*Verification, error) {
+func (r *Repository) demographic(recordID uuid.UUID, field, plain string, cipherText *string) (string, error) {
+	if cipherText != nil && *cipherText != "" {
+		if r.cipher == nil {
+			return "", fmt.Errorf("kyc demographics encrypted but no cipher configured")
+		}
+		return r.cipher.Decrypt(demographicsPurpose, recordID.String(), field, *cipherText)
+	}
+	return plain, nil
+}
+
+func (r *Repository) scanVerification(row pgx.Row) (*Verification, error) {
 	var v Verification
+	var firstC, lastC, dobC *string
 	err := row.Scan(&v.ID, &v.UserID, &v.Provider, &v.IDType, &v.IdentifierMasked, &v.Status,
 		&v.ProviderReference, &v.ProviderVerificationID, &v.FaceMatchStatus, &v.LivenessStatus,
 		&v.TierAwarded, &v.FailureReason, &v.Metadata, &v.CreatedAt, &v.UpdatedAt,
-		&v.IdentifierFingerprint, &v.VerifiedFirstName, &v.VerifiedLastName, &v.VerifiedDOB)
+		&v.IdentifierFingerprint, &v.VerifiedFirstName, &v.VerifiedLastName, &v.VerifiedDOB,
+		&firstC, &lastC, &dobC)
 	if err != nil {
 		return nil, database.MapError(err)
 	}
+	var derr error
+	if v.VerifiedFirstName, derr = r.demographic(v.ID, "verified_first_name", v.VerifiedFirstName, firstC); derr != nil {
+		return nil, derr
+	}
+	if v.VerifiedLastName, derr = r.demographic(v.ID, "verified_last_name", v.VerifiedLastName, lastC); derr != nil {
+		return nil, derr
+	}
+	if v.VerifiedDOB, derr = r.demographic(v.ID, "verified_dob", v.VerifiedDOB, dobC); derr != nil {
+		return nil, derr
+	}
 	return &v, nil
+}
+
+func scanVerification(row pgx.Row) (*Verification, error) {
+	return (&Repository{}).scanVerification(row)
 }
 
 // Create inserts a pending verification.
@@ -76,7 +113,7 @@ func (r *Repository) LatestByUser(ctx context.Context, q database.Querier, userI
 	defer rows.Close()
 	out := make([]Verification, 0)
 	for rows.Next() {
-		v, err := scanVerification(rows)
+		v, err := r.scanVerification(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -87,13 +124,13 @@ func (r *Repository) LatestByUser(ctx context.Context, q database.Querier, userI
 
 // GetByProviderReference loads an attempt for webhook reconciliation.
 func (r *Repository) GetByProviderReference(ctx context.Context, q database.Querier, provider, ref string) (*Verification, error) {
-	return scanVerification(q.QueryRow(ctx, `SELECT `+verificationColumns+`
+	return r.scanVerification(q.QueryRow(ctx, `SELECT `+verificationColumns+`
 		FROM kyc_verifications WHERE provider = $1 AND provider_reference = $2`, provider, ref))
 }
 
 // GetByID loads one attempt owned by a user (used for liveness sessions).
 func (r *Repository) GetByID(ctx context.Context, q database.Querier, userID, id uuid.UUID) (*Verification, error) {
-	return scanVerification(q.QueryRow(ctx, `SELECT `+verificationColumns+`
+	return r.scanVerification(q.QueryRow(ctx, `SELECT `+verificationColumns+`
 		FROM kyc_verifications WHERE id = $1 AND user_id = $2`, id, userID))
 }
 
@@ -130,7 +167,9 @@ func (r *Repository) CreateWebhookVerification(ctx context.Context, q database.Q
 // RecordWebhookEvent stores a Bytid webhook receipt unless already seen. It
 // returns the event row id and whether it was newly inserted, mirroring the
 // Paystack webhook deduplication in internal/webhook.
-func (r *Repository) RecordWebhookEvent(ctx context.Context, q database.Querier, eventID, eventType, payloadHash string) (uuid.UUID, bool, error) {
+// RecordWebhookEvent stores a Bytid webhook receipt unless already seen.
+// conflict=true means the event ID existed with a different payload hash.
+func (r *Repository) RecordWebhookEvent(ctx context.Context, q database.Querier, eventID, eventType, payloadHash string) (uuid.UUID, bool, bool, string, error) {
 	var id uuid.UUID
 	err := q.QueryRow(ctx, `INSERT INTO webhook_events (provider, event_id, event_type, payload_sha256)
 		VALUES ($1, $2, $3, $4)
@@ -138,11 +177,20 @@ func (r *Repository) RecordWebhookEvent(ctx context.Context, q database.Querier,
 		RETURNING id`, ProviderBytid, eventID, eventType, payloadHash).Scan(&id)
 	if err != nil {
 		if err == pgx.ErrNoRows {
-			return uuid.Nil, false, nil
+			var existingID uuid.UUID
+			var existingHash string
+			if serr := q.QueryRow(ctx, `SELECT id, payload_sha256 FROM webhook_events WHERE provider=$1 AND event_id=$2`, ProviderBytid, eventID).Scan(&existingID, &existingHash); serr != nil {
+				return uuid.Nil, false, false, "", database.MapError(serr)
+			}
+			if existingHash != payloadHash {
+				_, _ = q.Exec(ctx, `UPDATE webhook_events SET conflict_detected_at=now(), updated_at=now() WHERE id=$1 AND conflict_detected_at IS NULL`, existingID)
+				return existingID, false, true, existingHash, nil
+			}
+			return existingID, false, false, existingHash, nil
 		}
-		return uuid.Nil, false, database.MapError(err)
+		return uuid.Nil, false, false, "", database.MapError(err)
 	}
-	return id, true, nil
+	return id, true, false, "", nil
 }
 
 // WebhookEventStatus returns the processing state of a Bytid webhook event.
@@ -168,10 +216,120 @@ func (r *Repository) MarkWebhookEvent(ctx context.Context, q database.Querier, i
 // by the provider on a verification attempt (pending rows only in practice;
 // called before tier awarding).
 func (r *Repository) SetVerifiedDemographics(ctx context.Context, q database.Querier, id uuid.UUID, firstName, lastName, dob string) error {
+	if r.cipher != nil {
+		enc := func(field, val string) (*string, error) {
+			if val == "" {
+				return nil, nil
+			}
+			ct, err := r.cipher.Encrypt(demographicsPurpose, id.String(), field, val)
+			if err != nil {
+				return nil, err
+			}
+			return &ct, nil
+		}
+		fc, err := enc("verified_first_name", firstName)
+		if err != nil {
+			return err
+		}
+		lc, err := enc("verified_last_name", lastName)
+		if err != nil {
+			return err
+		}
+		dc, err := enc("verified_dob", dob)
+		if err != nil {
+			return err
+		}
+		_, err = q.Exec(ctx, `UPDATE kyc_verifications
+			SET verified_first_name = '', verified_last_name = '', verified_dob = '',
+			    verified_first_name_cipher = $2, verified_last_name_cipher = $3, verified_dob_cipher = $4, updated_at = now()
+			WHERE id = $1`, id, fc, lc, dc)
+		return database.MapError(err)
+	}
 	_, err := q.Exec(ctx, `UPDATE kyc_verifications
 		SET verified_first_name = $2, verified_last_name = $3, verified_dob = $4, updated_at = now()
 		WHERE id = $1`, id, firstName, lastName, dob)
 	return database.MapError(err)
+}
+
+// BackfillDemographicsEncryption encrypts legacy plaintext demographics
+// in bounded, resumable batches: rows are selected where any plaintext
+// field is present and its ciphertext is missing; each row is rewritten
+// with ciphertext and blanked plaintext. Safe to re-run (idempotent).
+func (r *Repository) BackfillDemographicsEncryption(ctx context.Context, q database.Querier, limit int) (int, error) {
+	if r.cipher == nil {
+		return 0, fmt.Errorf("kyc demographics backfill requires a cipher")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := q.Query(ctx, `SELECT id, verified_first_name, verified_last_name, verified_dob
+		FROM kyc_verifications
+		WHERE (verified_first_name <> '' OR verified_last_name <> '' OR verified_dob <> '')
+		  AND (verified_first_name_cipher IS NULL OR verified_last_name_cipher IS NULL OR verified_dob_cipher IS NULL)
+		ORDER BY created_at LIMIT $1`, limit)
+	if err != nil {
+		return 0, database.MapError(err)
+	}
+	defer rows.Close()
+	type pending struct {
+		id               uuid.UUID
+		first, last, dob string
+	}
+	var batch []pending
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.id, &p.first, &p.last, &p.dob); err != nil {
+			return 0, database.MapError(err)
+		}
+		batch = append(batch, p)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, database.MapError(err)
+	}
+	rows.Close()
+	done := 0
+	for _, p := range batch {
+		enc := func(field, val string) (*string, error) {
+			if val == "" {
+				return nil, nil
+			}
+			ct, err := r.cipher.Encrypt(demographicsPurpose, p.id.String(), field, val)
+			if err != nil {
+				return nil, err
+			}
+			return &ct, nil
+		}
+		fc, err := enc("verified_first_name", p.first)
+		if err != nil {
+			return done, err
+		}
+		lc, err := enc("verified_last_name", p.last)
+		if err != nil {
+			return done, err
+		}
+		dc, err := enc("verified_dob", p.dob)
+		if err != nil {
+			return done, err
+		}
+		// Optimistic guard: only rewrite if plaintext still matches what
+		// was selected. A concurrent writer (new demographics) changes
+		// the plaintext/ciphertext, so our stale values cannot overwrite.
+		tag, err := q.Exec(ctx, `UPDATE kyc_verifications
+			SET verified_first_name = '', verified_last_name = '', verified_dob = '',
+			    verified_first_name_cipher = COALESCE($2, verified_first_name_cipher),
+			    verified_last_name_cipher = COALESCE($3, verified_last_name_cipher),
+			    verified_dob_cipher = COALESCE($4, verified_dob_cipher),
+			    updated_at = now()
+			WHERE id = $1
+			  AND verified_first_name = $5 AND verified_last_name = $6 AND verified_dob = $7
+			  AND verified_first_name_cipher IS NULL AND verified_last_name_cipher IS NULL AND verified_dob_cipher IS NULL`,
+			p.id, fc, lc, dc, p.first, p.last, p.dob)
+		if err != nil {
+			return done, database.MapError(err)
+		}
+		done += int(tag.RowsAffected())
+	}
+	return done, nil
 }
 
 // FindVerifiedIdentityOwner returns the user that owns a VERIFIED identity

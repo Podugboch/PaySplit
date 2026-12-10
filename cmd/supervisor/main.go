@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 )
@@ -61,7 +62,13 @@ func run() error {
 	results := make(chan childResult, len(children))
 	cmds := make(map[string]*exec.Cmd, len(children))
 	for _, ch := range children {
-		cmd := exec.Command(ch.bin)
+		// Operator-supplied paths only (env at process start or the
+		// fixed /app defaults); never request-derived. Require an
+		// absolute path so PATH lookup can never select the binary.
+		if !filepath.IsAbs(ch.bin) {
+			return fmt.Errorf("child %s path %q must be absolute", ch.name, ch.bin)
+		}
+		cmd := exec.Command(ch.bin) // #nosec G204 -- fixed operator-configured child paths (validated absolute above), no user input
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		cmd.Stdin = nil

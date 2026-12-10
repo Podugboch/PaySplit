@@ -8,6 +8,19 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// SuspensionGeneration returns the monotonic generation of the durable
+// suspension control row (Phase 14 acceptance §M: resume approvals bind
+// to the generation they were approved against, so an older approval
+// cannot override a newer emergency suspension).
+func (s *Service) SuspensionGeneration(ctx context.Context, q database.Querier) (int64, error) {
+	var gen int64
+	err := q.QueryRow(ctx, `SELECT COALESCE(generation, 0) FROM system_controls WHERE key = $1`, AutoDistributionSuspendedKey).Scan(&gen)
+	if err != nil {
+		return 0, database.MapError(err)
+	}
+	return gen, nil
+}
+
 // AutoDistributionSuspendedKey is the system_controls row key for the
 // global automatic-distribution suspension (Phase 10D.1).
 const AutoDistributionSuspendedKey = "auto_distribution_suspended"

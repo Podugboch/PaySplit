@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Podugboch/PaySplit/internal/database"
+	"github.com/Podugboch/PaySplit/internal/dataprotection"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -20,6 +21,11 @@ func NewRepository() *Repository { return &Repository{} }
 // CreateDeposit inserts a deposit unless the provider reference was already
 // seen. It reports whether a new row was created.
 func (r *Repository) CreateDeposit(ctx context.Context, q database.Querier, d *SalaryDeposit, raw json.RawMessage) (bool, error) {
+	// Phase 12: raw_event stores only the redacted projection; typed
+	// columns + re-verification carry the financial evidence.
+	if len(raw) > 0 {
+		raw = json.RawMessage(dataprotection.RedactJSON(raw))
+	}
 	var id uuid.UUID
 	err := q.QueryRow(ctx, `INSERT INTO salary_deposits
 		(user_id, amount_kobo, provider, provider_reference, status, classification_status, paid_at, raw_event)
@@ -37,12 +43,25 @@ func (r *Repository) CreateDeposit(ctx context.Context, q database.Querier, d *S
 	return true, nil
 }
 
+// PurgeExpiredRawEvents wipes redacted-projection raw_event copies past
+// retention for deposits no longer awaiting evidence. Typed evidence,
+// provenance, and classification history are untouched.
+func (r *Repository) PurgeExpiredRawEvents(ctx context.Context, q database.Querier, olderThan time.Time) (int64, error) {
+	tag, err := q.Exec(ctx, `UPDATE salary_deposits SET raw_event = NULL
+		WHERE raw_event IS NOT NULL AND created_at < $1
+		  AND classification_status <> 'pending_evidence'`, olderThan)
+	if err != nil {
+		return 0, database.MapError(err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // GetDepositForUpdate locks a deposit for processing.
 func (r *Repository) GetDepositForUpdate(ctx context.Context, q database.Querier, id uuid.UUID) (*SalaryDeposit, error) {
 	var d SalaryDeposit
-	err := q.QueryRow(ctx, `SELECT id, user_id, amount_kobo, provider, provider_reference, status, paid_at, created_at, classification_status
+	err := q.QueryRow(ctx, `SELECT id, user_id, amount_kobo, provider, provider_reference, status, paid_at, created_at, classification_status, risk_hold, source_webhook_event_id
 		FROM salary_deposits WHERE id = $1 FOR UPDATE`, id).
-		Scan(&d.ID, &d.UserID, &d.AmountKobo, &d.Provider, &d.ProviderReference, &d.Status, &d.PaidAt, &d.CreatedAt, &d.ClassificationStatus)
+		Scan(&d.ID, &d.UserID, &d.AmountKobo, &d.Provider, &d.ProviderReference, &d.Status, &d.PaidAt, &d.CreatedAt, &d.ClassificationStatus, &d.RiskHold, &d.SourceWebhookEventID)
 	if err != nil {
 		return nil, database.MapError(err)
 	}
@@ -72,13 +91,13 @@ func (r *Repository) SetDepositStatus(ctx context.Context, q database.Querier, i
 }
 
 const payoutColumns = `id, user_id, execution_id, allocation_id, beneficiary_id, amount_kobo,
-	reference, provider, recipient_code, status, transfer_code, provider_reference,
+	reference, provider, recipient_code, beneficiary_version, destination_digest, status, transfer_code, provider_reference,
 	attempts, last_error, created_at, updated_at, processed_at`
 
 func scanPayout(row pgx.Row) (*Payout, error) {
 	var p Payout
 	err := row.Scan(&p.ID, &p.UserID, &p.ExecutionID, &p.AllocationID, &p.BeneficiaryID, &p.AmountKobo,
-		&p.Reference, &p.Provider, &p.RecipientCode, &p.Status, &p.TransferCode, &p.ProviderReference,
+		&p.Reference, &p.Provider, &p.RecipientCode, &p.BeneficiaryVersion, &p.DestinationDigest, &p.Status, &p.TransferCode, &p.ProviderReference,
 		&p.Attempts, &p.LastError, &p.CreatedAt, &p.UpdatedAt, &p.ProcessedAt)
 	if err != nil {
 		return nil, database.MapError(err)
@@ -89,11 +108,11 @@ func scanPayout(row pgx.Row) (*Payout, error) {
 // CreatePayout inserts a payout.
 func (r *Repository) CreatePayout(ctx context.Context, q database.Querier, p *Payout) error {
 	err := q.QueryRow(ctx, `INSERT INTO payouts
-		(user_id, execution_id, allocation_id, beneficiary_id, amount_kobo, reference, provider, recipient_code, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		(user_id, execution_id, allocation_id, beneficiary_id, amount_kobo, reference, provider, recipient_code, beneficiary_version, destination_digest, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		RETURNING id, attempts, created_at, updated_at`,
 		p.UserID, p.ExecutionID, p.AllocationID, p.BeneficiaryID, p.AmountKobo, p.Reference,
-		p.Provider, p.RecipientCode, p.Status).
+		p.Provider, p.RecipientCode, p.BeneficiaryVersion, p.DestinationDigest, p.Status).
 		Scan(&p.ID, &p.Attempts, &p.CreatedAt, &p.UpdatedAt)
 	return database.MapError(err)
 }

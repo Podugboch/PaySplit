@@ -11,7 +11,9 @@ import (
 
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/payment/gateway"
+	"github.com/Podugboch/PaySplit/internal/risk"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 var nubanPattern = regexp.MustCompile(`^\d{10}$`)
@@ -36,6 +38,7 @@ type Service struct {
 	registrationProvider  string
 	secondaryProvider     string
 	secondaryBankVerifier gateway.BankDirectory
+	riskSvc               *risk.Service
 
 	bankMu     sync.Mutex
 	bankCache  []gateway.Bank
@@ -46,6 +49,41 @@ type Service struct {
 // interfaces. A disabled provider fails explicitly at call time.
 func NewService(db *database.DB, repo *Repository, banks gateway.BankDirectory, beneficiaries gateway.BeneficiaryRegistrar) *Service {
 	return &Service{db: db, repo: repo, banks: banks, beneficiaries: beneficiaries}
+}
+
+// riskSvc is the optional Phase 16 engine (nil = legacy behaviour in
+// unit constructions; app wiring always sets it).
+var _ = risk.DecisionAllow
+
+// WithRisk wires the Phase 16 risk engine: destination digests,
+// version binding, and create/update lifecycle assessments.
+func (s *Service) WithRisk(svc *risk.Service) *Service {
+	s.riskSvc = svc
+	return s
+}
+
+func (s *Service) riskGate(ctx context.Context, in risk.OpInput) error {
+	if s.riskSvc == nil {
+		return nil
+	}
+	res, err := s.riskSvc.AssessStandalone(ctx, in)
+	if err != nil {
+		return err
+	}
+	switch res.EffectiveDecision {
+	case risk.DecisionBlock:
+		return ErrRiskBlocked
+	case risk.DecisionHold, risk.DecisionStepUp, risk.DecisionReview:
+		return ErrRiskHold
+	}
+	return nil
+}
+
+func (s *Service) digest(bankCode, account string) string {
+	if s.riskSvc == nil {
+		return ""
+	}
+	return s.riskSvc.DestinationDigest(bankCode, account)
 }
 
 // WithMappingVerification enables provider-specific beneficiary bank mapping
@@ -226,6 +264,15 @@ func (s *Service) Create(ctx context.Context, userID uuid.UUID, in CreateInput) 
 	if err != nil {
 		return nil, err
 	}
+	// Phase 16: assess BEFORE the irreversible provider registration
+	// (rapid-creation velocity; hard prohibitions always enforced).
+	if err := s.riskGate(ctx, risk.OpInput{
+		OperationType: risk.OpBeneficiaryCreate, OperationID: "",
+		OperationInstance: "beneficiary-create:" + userID.String() + ":" + s.digest(in.BankCode, in.AccountNumber) + ":" + uuid.NewString(),
+		UserID:            userID, AmountKobo: 0,
+	}); err != nil {
+		return nil, err
+	}
 	recipient, err := s.beneficiaries.RegisterBeneficiary(ctx, gateway.BeneficiaryRequest{Name: resolved.AccountName, AccountNumber: in.AccountNumber, BankCode: in.BankCode})
 	if err != nil {
 		return nil, mapProviderErr(err)
@@ -234,6 +281,7 @@ func (s *Service) Create(ctx context.Context, userID uuid.UUID, in CreateInput) 
 		UserID: userID, Name: in.Name, BankCode: in.BankCode, BankName: in.BankName,
 		AccountNumber: in.AccountNumber, AccountName: resolved.AccountName,
 		RecipientCode: &recipient.RecipientCode, Status: "active",
+		DestinationVersion: 1, DestinationDigest: s.digest(in.BankCode, in.AccountNumber),
 	}
 	if err := s.repo.Create(ctx, s.db.Pool, b); err != nil {
 		if errors.Is(err, database.ErrConflict) {
@@ -288,14 +336,39 @@ func (s *Service) Update(ctx context.Context, userID, id uuid.UUID, in UpdateInp
 		if err != nil {
 			return nil, err
 		}
+		// Phase 16: bind the change to the NEW material destination
+		// before re-registration; version bump + digest persist with
+		// the update below, invalidating stale authorizations.
+		newDigest := s.digest(b.BankCode, b.AccountNumber)
+		if err := s.riskGate(ctx, risk.OpInput{
+			OperationType: risk.OpBeneficiaryUpdate, OperationID: b.ID.String(),
+			OperationInstance: "beneficiary-update:" + b.ID.String() + ":" + newDigest,
+			UserID:            userID, BeneficiaryID: &b.ID, AmountKobo: 0,
+		}); err != nil {
+			return nil, err
+		}
 		recipient, err := s.beneficiaries.RegisterBeneficiary(ctx, gateway.BeneficiaryRequest{Name: resolved.AccountName, AccountNumber: b.AccountNumber, BankCode: b.BankCode})
 		if err != nil {
 			return nil, mapProviderErr(err)
 		}
 		b.AccountName = resolved.AccountName
 		b.RecipientCode = &recipient.RecipientCode
+		b.DestinationVersion++
+		now := time.Now().UTC()
+		b.DestinationChangedAt = &now
+		b.DestinationDigest = newDigest
 	}
-	updated, err := s.repo.Update(ctx, s.db.Pool, b)
+	var updated *Beneficiary
+	err = s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('beneficiary:' || $1::text, 0))`, b.ID); err != nil {
+			return database.MapError(err)
+		}
+		u, err := s.repo.Update(ctx, tx, b)
+		if err == nil {
+			updated = u
+		}
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, database.ErrConflict) {
 			return nil, ErrDuplicate
@@ -319,7 +392,12 @@ func (s *Service) Delete(ctx context.Context, userID, id uuid.UUID) error {
 			s.invalidateMappings(ctx, b, "beneficiary_deleted")
 		}
 	}
-	err := s.repo.SoftDelete(ctx, s.db.Pool, id, userID)
+	err := s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('beneficiary:' || $1::text, 0))`, id); err != nil {
+			return database.MapError(err)
+		}
+		return s.repo.SoftDelete(ctx, tx, id, userID)
+	})
 	if errors.Is(err, database.ErrNotFound) {
 		return ErrNotFound
 	}

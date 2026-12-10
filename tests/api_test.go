@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -29,8 +28,9 @@ func TestAuthRegisterLoginRefreshRotation(t *testing.T) {
 	h.expect("POST", "/v1/auth/refresh", map[string]any{"refresh_token": refresh}, "", http.StatusBadRequest)
 	h.expect("POST", "/v1/auth/refresh", map[string]any{"refresh_token": newRefresh}, "", http.StatusBadRequest)
 
-	// The short-lived access token remains valid until expiry.
-	h.expect("GET", "/v1/users/me", nil, access, http.StatusOK)
+	// Phase 11: reuse detection also revokes the durable session, so the
+	// previously issued access token dies immediately (not at expiry).
+	h.expect("GET", "/v1/users/me", nil, access, http.StatusUnauthorized)
 }
 
 func TestAuthPasswordResetRevokesSessions(t *testing.T) {
@@ -41,14 +41,7 @@ func TestAuthPasswordResetRevokesSessions(t *testing.T) {
 
 	h.expect("POST", "/v1/auth/forgot-password", map[string]any{"email": email}, "", http.StatusAccepted)
 
-	var body string
-	if err := h.db.Pool.QueryRow(h.ctx, `SELECT body FROM notifications WHERE type = 'password_reset' ORDER BY created_at DESC LIMIT 1`).Scan(&body); err != nil {
-		t.Fatalf("read reset email: %v", err)
-	}
-	m := regexp.MustCompile(`[A-Za-z0-9_-]{40,}`).FindString(body)
-	if m == "" {
-		t.Fatalf("no token in reset email: %q", body)
-	}
+	m := h.latestAuthToken("password_reset")
 	newPassword := "new-correct-horse"
 	h.expect("POST", "/v1/auth/reset-password", map[string]any{"token": m, "password": newPassword}, "", http.StatusOK)
 

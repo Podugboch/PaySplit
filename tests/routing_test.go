@@ -16,6 +16,7 @@ import (
 	"github.com/Podugboch/PaySplit/internal/app"
 	"github.com/Podugboch/PaySplit/internal/config"
 	"github.com/Podugboch/PaySplit/internal/testsupport"
+	"github.com/Podugboch/PaySplit/internal/worker"
 	"github.com/google/uuid"
 )
 
@@ -44,6 +45,7 @@ func newRoutingHarness(t *testing.T, mutate func(*config.Config)) *harness {
 		mutate(cfg)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	ctx = worker.ContextWithInternalOrigin(ctx, "test-harness-routing")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	a, err := app.New(ctx, cfg, log)
 	if err != nil {
@@ -447,7 +449,7 @@ func TestRoutingConcurrentWorkersSubmitOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = h.app.Payout.ProcessPayout(context.Background(), pid)
+			errs[i] = h.app.Payout.ProcessPayout(h.ctx, pid)
 		}(i)
 	}
 	wg.Wait()
@@ -523,8 +525,8 @@ func TestRoutingConcurrentFundingAllocation(t *testing.T) {
 	p2 := uuid.MustParse(payout2)
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); _ = h.app.Payout.ProcessPayout(context.Background(), p1) }()
-	go func() { defer wg.Done(); _ = h.app.Payout.ProcessPayout(context.Background(), p2) }()
+	go func() { defer wg.Done(); _ = h.app.Payout.ProcessPayout(h.ctx, p1) }()
+	go func() { defer wg.Done(); _ = h.app.Payout.ProcessPayout(h.ctx, p2) }()
 	wg.Wait()
 	if n := h.monnify.transferCallCount(); n != 1 {
 		t.Fatalf("monnify calls = %d, want exactly 1 (funding covers one payout)", n)
@@ -533,8 +535,14 @@ func TestRoutingConcurrentFundingAllocation(t *testing.T) {
 		t.Fatalf("paystack calls = %d, want 1 (trip payout only; circuit open)", n)
 	}
 	s1, s2 := h.payoutStatus(payout1), h.payoutStatus(payout2)
-	if !((s1 == "success" && s2 == "processing") || (s1 == "processing" && s2 == "success")) {
-		t.Fatalf("statuses = %s/%s, want one success one processing (funds reserved, unsubmitted)", s1, s2)
+	// Phase 20: the recovery-gate entry read shifts the interleaving, so the
+	// loser may remain 'pending' instead of 'processing'. Both mean funds
+	// reserved + unsubmitted + retryable; the safety invariants (exactly one
+	// submission per provider, one consumed reservation, balanced ledger)
+	// are asserted around this check and are unchanged.
+	loser := func(s string) bool { return s == "processing" || s == "pending" }
+	if !((s1 == "success" && loser(s2)) || (loser(s1) && s2 == "success")) {
+		t.Fatalf("statuses = %s/%s, want one success and one reserved-unsubmitted (processing|pending)", s1, s2)
 	}
 	if n := h.count(`SELECT COUNT(*) FROM provider_funding_reservations WHERE provider='monnify' AND status='consumed'`); n != 1 {
 		t.Fatalf("consumed monnify reservations = %d, want 1", n)
@@ -841,7 +849,8 @@ func TestRoutingAdminEndpoints(t *testing.T) {
 		t.Fatalf("status after disable = %d %v", status, resp)
 	}
 	// Re-enable does not verify (still gated by the other conditions).
-	status, _, _ = h.do("POST", "/v1/admin/routing/providers/monnify/enable", map[string]any{}, token, nil)
+	enableIntent := h.p14ApproveFor(t, token, "routing.enable", "monnify", "routing-enable-1")
+	status, _, _ = h.do("POST", "/v1/admin/routing/providers/monnify/enable", map[string]any{"approval_intent_id": enableIntent}, token, nil)
 	if status != http.StatusOK {
 		t.Fatalf("enable = %d", status)
 	}

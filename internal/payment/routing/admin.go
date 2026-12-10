@@ -8,12 +8,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/approvals"
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/httpx"
 	"github.com/Podugboch/PaySplit/internal/middleware"
 	"github.com/Podugboch/PaySplit/internal/payment/gateway"
+	"github.com/Podugboch/PaySplit/internal/rbac"
+	"github.com/Podugboch/PaySplit/internal/risk"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 // AdminService abstracts what the admin HTTP handler needs, so handlers can
@@ -28,29 +32,103 @@ type AdminService interface {
 // offers NO operation that forces failover, moves a submitted attempt or
 // bypasses unknown-outcome safeguards.
 type AdminHandler struct {
-	db       *database.DB
-	repo     *Repository
-	engine   *Engine
-	services AdminService
+	db           *database.DB
+	repo         *Repository
+	engine       *Engine
+	services     AdminService
+	approvalsSvc *approvals.Service
+	riskSvc      *risk.Service
+}
+
+// SetRisk wires the Phase 16 risk overlay (§K): start-actions
+// (enable, passed verification, funding) are additionally
+// risk-assessed BEFORE maker-checker intent consumption (refusals
+// never burn evidence). Protective disable/revocation paths never
+// consult the overlay and cannot be blocked by heuristics.
+func (h *AdminHandler) SetRisk(svc *risk.Service) { h.riskSvc = svc }
+
+func (h *AdminHandler) riskRefused(w http.ResponseWriter, r *http.Request, opType, provider string) bool {
+	if h.riskSvc == nil {
+		return false
+	}
+	uid := middleware.UserID(r.Context())
+	res, err := h.riskSvc.AssessStandalone(r.Context(), risk.OpInput{
+		OperationType: "provider_routing_change", OperationID: provider,
+		OperationInstance: "routing:" + opType + ":" + provider + ":" + uuid.NewString(),
+		UserID:            uid, SessionID: sessionPtr(r), AmountKobo: 0,
+	})
+	if err != nil {
+		httpx.Error(w, http.StatusInternalServerError, "risk_unavailable", "Risk authorization is unavailable.")
+		return true
+	}
+	if !res.Allowed() {
+		code := "risk_blocked"
+		if res.EffectiveDecision != risk.DecisionBlock {
+			code = "risk_hold"
+		}
+		httpx.Error(w, http.StatusConflict, code, "This routing change is refused by risk policy.")
+		return true
+	}
+	return false
+}
+
+// approvalIntentFromBody extracts approval_intent_id (uuid string) from a decoded JSON body.
+func approvalIntentFromBody(body map[string]any) *uuid.UUID {
+	v, _ := body["approval_intent_id"].(string)
+	if v == "" {
+		return nil
+	}
+	id, err := uuid.Parse(v)
+	if err != nil {
+		return nil
+	}
+	return &id
+}
+
+// SetStepUpVerifier wires Phase 15 execution evidence (app wiring).
+func (h *AdminHandler) SetStepUpVerifier(v approvals.StepUpVerifier, requiredDefault bool) {
+	h.approvalsSvc.SetStepUp(v)
+	h.approvalsSvc.SetStepUpRequiredDefault(requiredDefault)
+}
+
+func sessionPtr(r *http.Request) *uuid.UUID {
+	if pr, ok := middleware.PrincipalFrom(r.Context()); ok && pr.SessionID != uuid.Nil {
+		s := pr.SessionID
+		return &s
+	}
+	return nil
 }
 
 // NewAdminHandler wires the routing admin handler.
 func NewAdminHandler(db *database.DB, repo *Repository, engine *Engine, services AdminService) *AdminHandler {
-	return &AdminHandler{db: db, repo: repo, engine: engine, services: services}
+	return &AdminHandler{db: db, repo: repo, engine: engine, services: services, approvalsSvc: approvals.NewService(db)}
 }
 
 // Routes mounts admin routing endpoints.
-func (h *AdminHandler) Routes(r chi.Router) {
+// ReadRoutes mounts routing evidence reads (permission-gated by router).
+func (h *AdminHandler) ReadRoutes(r chi.Router) {
 	r.Get("/admin/routing/status", h.status)
 	r.Get("/admin/routing/decisions", h.decisions)
 	r.Get("/admin/routing/decisions/{id}", h.decision)
 	r.Get("/admin/routing/failovers", h.failovers)
 	r.Get("/admin/routing/queued-payouts", h.queued)
 	r.Get("/admin/routing/unresolved", h.unresolved)
+}
+
+// VerifyRoutes mounts provider verification recording (routing:verify).
+func (h *AdminHandler) VerifyRoutes(r chi.Router) {
+	r.Post("/admin/routing/providers/{provider}/verify", h.verify)
+}
+
+// FundingRoutes mounts funding snapshot recording (routing:funding:record).
+func (h *AdminHandler) FundingRoutes(r chi.Router) {
+	r.Post("/admin/routing/funding-snapshots", h.fundingSnapshot)
+}
+
+// ControlRoutes mounts provider enable/disable (routing:control).
+func (h *AdminHandler) ControlRoutes(r chi.Router) {
 	r.Post("/admin/routing/providers/{provider}/disable", h.disable)
 	r.Post("/admin/routing/providers/{provider}/enable", h.enable)
-	r.Post("/admin/routing/providers/{provider}/verify", h.verify)
-	r.Post("/admin/routing/funding-snapshots", h.fundingSnapshot)
 }
 
 func (h *AdminHandler) status(w http.ResponseWriter, r *http.Request) {
@@ -208,8 +286,13 @@ func (h *AdminHandler) setStatus(w http.ResponseWriter, r *http.Request, mode st
 			cur.DisabledReason = &reason
 		}
 	case "enable":
-		// Re-enabling an admin-disabled provider does not verify it and
-		// does not enable configured credentials or transfers.
+		// Phase 14: re-enabling is a start-action requiring consumed dual
+		// approval (routing.enable intent). Does not verify the provider.
+		intentID := approvalIntentFromBody(body)
+		if intentID == nil {
+			httpx.Error(w, http.StatusBadRequest, "approval_required", "Enabling a provider requires an approved routing.enable intent (maker-checker).")
+			return
+		}
 		cur.AdminDisabled = false
 		cur.DisabledReason = nil
 	case "verify":
@@ -219,7 +302,35 @@ func (h *AdminHandler) setStatus(w http.ResponseWriter, r *http.Request, mode st
 		return
 	}
 	cur.UpdatedBy = &actor
-	if err := h.repo.UpsertProviderStatus(r.Context(), h.db.Pool, cur); err != nil {
+	uid := middleware.UserID(r.Context())
+	if mode == "enable" && h.riskRefused(w, r, "routing.enable", provider) {
+		return
+	}
+	err = rbac.PrivilegedTx(r.Context(), h.db, rbac.NewRepository(), uid,
+		rbac.PermRoutingControl, "routing.provider."+mode, "provider", provider,
+		middleware.RequestIDFrom(r), middleware.ClientIP(r),
+		map[string]any{"provider": provider, "status": mode},
+		func(tx pgx.Tx) error {
+			if mode == "enable" {
+				intentID := approvalIntentFromBody(body)
+				if err := h.approvalsSvc.ConsumeForRoutingEnableX(r.Context(), tx, *intentID, provider, uid, sessionPtr(r)); err != nil {
+					return err
+				}
+			}
+			// R-44: every provider control change bumps the generation,
+			// so enable approvals bound to older generations go stale.
+			if mode == "enable" || mode == "disable" {
+				if err := approvals.BumpProviderGeneration(r.Context(), tx, provider); err != nil {
+					return err
+				}
+			}
+			return h.repo.UpsertProviderStatus(r.Context(), tx, cur)
+		})
+	if err != nil {
+		if err == rbac.ErrForbidden {
+			httpx.Error(w, http.StatusForbidden, "forbidden", "You do not have permission to perform this action.")
+			return
+		}
 		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not update provider status.")
 		return
 	}
@@ -312,6 +423,53 @@ func (h *AdminHandler) handleVerify(w http.ResponseWriter, r *http.Request, prov
 		Method: method, Result: result, EvidenceRef: evidenceRef,
 		VerifiedAt: verifiedAt, ExpiresAt: expiresAt, Actor: actor,
 	}
+	// Phase 14: a PASSED verification enables money routing — mandatory
+	// dual approval (routing.verify intent consumed in this tx). Failed
+	// results are stop-actions and stay single-actor.
+	uid := middleware.UserID(r.Context())
+	if result == "passed" {
+		intentID := approvalIntentFromBody(body)
+		if intentID == nil {
+			httpx.Error(w, http.StatusBadRequest, "approval_required", "Recording passed verification requires an approved routing.verify intent (maker-checker).")
+			return
+		}
+		if h.riskRefused(w, r, "routing.verify", provider) {
+			return
+		}
+		err := rbac.PrivilegedTx(ctx, h.db, rbac.NewRepository(), uid,
+			rbac.PermRoutingVerify, "routing.verify", "provider", provider,
+			middleware.RequestIDFrom(r), middleware.ClientIP(r),
+			map[string]any{"provider": provider, "status": result},
+			func(tx pgx.Tx) error {
+				if err := h.approvalsSvc.ConsumeForOperationX(ctx, tx, *intentID, "routing.verify", provider, uid, sessionPtr(r)); err != nil {
+					return err
+				}
+				if err := h.repo.RecordVerificationEvidence(ctx, tx, ev); err != nil {
+					return err
+				}
+				valid, _ := h.repo.HasValidVerification(ctx, tx, provider, env, capability, time.Now().UTC())
+				cur.Verified = valid
+				cur.UpdatedBy = &actor
+				return h.repo.UpsertProviderStatus(ctx, tx, cur)
+			})
+		if err != nil {
+			if err == rbac.ErrForbidden {
+				httpx.Error(w, http.StatusForbidden, "forbidden", "You do not have permission to perform this action.")
+				return
+			}
+			httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not record verification evidence.")
+			return
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+			"provider_status": cur,
+			"evidence": map[string]any{
+				"provider": provider, "environment": env, "capability": capability,
+				"method": method, "result": result, "evidence_ref": evidenceRef,
+				"verified_at": verifiedAt.Format(time.RFC3339), "scope_valid": cur.Verified,
+			},
+		}})
+		return
+	}
 	if err := h.repo.RecordVerificationEvidence(ctx, h.db.Pool, ev); err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not record verification evidence.")
 		return
@@ -377,8 +535,33 @@ func (h *AdminHandler) fundingSnapshot(w http.ResponseWriter, r *http.Request) {
 	availF, _ := body["available_kobo"].(float64)
 	feeF, _ := body["fee_kobo"].(float64)
 	actor := middleware.UserID(r.Context()).String()
-	if err := h.repo.UpsertFundingSnapshot(r.Context(), h.db.Pool, strings.ToLower(provider),
-		strings.ToUpper(currency), int64(availF), int64(feeF), "admin:"+actor); err != nil {
+	uid := middleware.UserID(r.Context())
+	// Phase 14 acceptance: funding recording feeds routing eligibility —
+	// mandatory dual approval (routing.funding intent consumed in-tx).
+	intentID := approvalIntentFromBody(body)
+	if intentID == nil {
+		httpx.Error(w, http.StatusBadRequest, "approval_required", "Recording a funding snapshot requires an approved routing.funding intent (maker-checker).")
+		return
+	}
+	if h.riskRefused(w, r, "routing.funding", strings.ToLower(provider)) {
+		return
+	}
+	err := rbac.PrivilegedTx(r.Context(), h.db, rbac.NewRepository(), uid,
+		rbac.PermRoutingFundingRecord, "routing.funding.record", "provider", strings.ToLower(provider),
+		middleware.RequestIDFrom(r), middleware.ClientIP(r),
+		map[string]any{"provider": strings.ToLower(provider)},
+		func(tx pgx.Tx) error {
+			if err := h.approvalsSvc.ConsumeForOperationX(r.Context(), tx, *intentID, "routing.funding", strings.ToLower(provider), uid, sessionPtr(r)); err != nil {
+				return err
+			}
+			return h.repo.UpsertFundingSnapshot(r.Context(), tx, strings.ToLower(provider),
+				strings.ToUpper(currency), int64(availF), int64(feeF), "admin:"+actor)
+		})
+	if err != nil {
+		if err == rbac.ErrForbidden {
+			httpx.Error(w, http.StatusForbidden, "forbidden", "You do not have permission to perform this action.")
+			return
+		}
 		httpx.Error(w, http.StatusInternalServerError, "internal_error", "Could not record funding snapshot.")
 		return
 	}

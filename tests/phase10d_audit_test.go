@@ -222,7 +222,7 @@ func TestPhase10D_DeficitRecoveryNotification(t *testing.T) {
 func TestPhase10D_ProductionRequiresSenderKey(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("APP_ENV", "production")
-	t.Setenv("DATABASE_URL", "postgres://u:p@localhost:5432/db?sslmode=require")
+	t.Setenv("DATABASE_URL", "postgres://u:p@localhost:5432/db?sslmode=verify-full")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("KYC_IDENTITY_HMAC_KEY", strings.Repeat("k", 40))
 	t.Setenv("SALARY_SENDER_HMAC_KEY", "")
@@ -254,7 +254,7 @@ func TestPhase10D_Migration12ToLatestSeededHistory(t *testing.T) {
 		Password("postgres").
 		RuntimePath(filepath.Join(root, "runtime")).
 		DataPath(filepath.Join(root, "data")).
-		CachePath(filepath.Join(root, "cache")).
+		CachePath(pgCacheDir(root)).
 		Logger(nil)
 	pg := embeddedpostgres.NewDatabase(cfg)
 	if err := pg.Start(); err != nil {

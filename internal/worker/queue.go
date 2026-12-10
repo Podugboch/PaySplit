@@ -5,10 +5,11 @@ package worker
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"time"
 
 	"github.com/Podugboch/PaySplit/internal/database"
@@ -109,6 +110,27 @@ func (q *Queue) Complete(ctx context.Context, db *database.DB, id uuid.UUID, wor
 	tag, err := db.Pool.Exec(ctx, `UPDATE jobs SET status = 'succeeded', locked_at = NULL,
 		locked_by = NULL, lease_expires_at = NULL, updated_at = now()
 		WHERE id = $1 AND status = 'running' AND locked_by = $2 AND fencing_token = $3`, id, workerID, fencing)
+	if err != nil {
+		return database.MapError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrLeaseLost
+	}
+	return nil
+}
+
+// Defer returns a claimed job to the queue WITHOUT consuming an attempt
+// (Phase 20 recovery quarantine): the job stays queued for runAt with its
+// attempts unchanged, lease fields cleared. Fenced like Complete/Fail — a
+// worker that lost its lease cannot defer. The fencing token is retained;
+// the next claim bumps it, and completion requires status='running', so a
+// deferred job can never be completed by this worker afterwards.
+func (q *Queue) Defer(ctx context.Context, db *database.DB, id uuid.UUID, workerID string, fencing int64, runAt time.Time) error {
+	tag, err := db.Pool.Exec(ctx, `UPDATE jobs SET status = 'queued', run_at = $4,
+		last_error = 'deferred: recovery quarantine', locked_at = NULL, locked_by = NULL,
+		lease_expires_at = NULL, updated_at = now()
+		WHERE id = $1 AND status = 'running' AND locked_by = $2 AND fencing_token = $3`,
+		id, workerID, fencing, runAt)
 	if err != nil {
 		return database.MapError(err)
 	}
@@ -224,17 +246,22 @@ func (q *Queue) ListDead(ctx context.Context, db *database.DB, limit int) ([]Job
 // RequeueDead moves a dead-letter job back to the queue with a fresh attempt
 // budget and a new fencing token. The action is audited.
 func (q *Queue) RequeueDead(ctx context.Context, db *database.DB, id uuid.UUID, actor string) error {
-	err := db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		var fencing int64
-		err := tx.QueryRow(ctx, `UPDATE jobs SET status = 'queued', attempts = 0, run_at = now(),
-			fencing_token = fencing_token + 1, updated_at = now()
-			WHERE id = $1 AND status = 'dead' RETURNING fencing_token`, id).Scan(&fencing)
-		if err != nil {
-			return database.MapError(err)
-		}
-		return recordEvent(ctx, tx, id, "dead_letter_requeued", actor, fencing, "operator requeued dead-letter job")
+	return db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		return q.RequeueDeadTx(ctx, tx, id, actor)
 	})
-	return err
+}
+
+// RequeueDeadTx resets a dead job inside the caller's transaction
+// (Phase 13: composed with permission revalidation + chained audit).
+func (q *Queue) RequeueDeadTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, actor string) error {
+	var fencing int64
+	err := tx.QueryRow(ctx, `UPDATE jobs SET status = 'queued', attempts = 0, run_at = now(),
+		fencing_token = fencing_token + 1, updated_at = now()
+		WHERE id = $1 AND status = 'dead' RETURNING fencing_token`, id).Scan(&fencing)
+	if err != nil {
+		return database.MapError(err)
+	}
+	return recordEvent(ctx, tx, id, "dead_letter_requeued", actor, fencing, "operator requeued dead-letter job")
 }
 
 // recordEvent appends an immutable job audit event.
@@ -256,11 +283,23 @@ func backoffFor(attempt int) time.Duration {
 	return d
 }
 
+// jitterInt64 returns a crypto/rand int in [0,n) (retry jitter).
+func jitterInt64(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(b[:]) % uint64(n)) // #nosec G115 -- modulo result is < n (int64-bounded) by construction
+}
+
 // jitteredBackoff adds up to 20% random jitter to avoid retry storms.
 func jitteredBackoff(attempt int) time.Duration {
 	d := backoffFor(attempt)
 	if d <= 0 {
 		return d
 	}
-	return d + time.Duration(rand.Int64N(int64(d/5)+1))
+	return d + time.Duration(jitterInt64(int64(d/5)+1))
 }

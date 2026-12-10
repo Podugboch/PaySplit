@@ -72,6 +72,13 @@ const (
 	AllocationFailed     = "failed"
 )
 
+// Phase 16 risk-hold sentinels (defined here so the split handler can
+// map them without importing payout).
+var (
+	ErrRiskHoldWhole   = errors.New("risk: distribution held pending additional controls")
+	ErrRiskHeldDeposit = errors.New("risk: deposit under velocity restriction")
+)
+
 // Rule/execution errors.
 var (
 	ErrRuleNotFound           = errors.New("split rule not found")

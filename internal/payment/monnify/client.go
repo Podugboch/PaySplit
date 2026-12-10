@@ -55,6 +55,7 @@ type Config struct {
 	BaseURL             string
 	APIKey              string
 	SecretKey           string
+	SecretKeyPrevious   string // previous secret accepted only for webhook verification during rotation
 	ContractCode        string
 	SourceAccountNumber string
 	HTTPClient          *http.Client
@@ -190,7 +191,7 @@ func (c *Client) do(ctx context.Context, op, method, path string, body any, out 
 			return gateway.TransportError(ProviderName, op, err)
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusUnauthorized && refresh == 0 {
 			c.invalidate()
 			if err := c.login(ctx); err != nil {

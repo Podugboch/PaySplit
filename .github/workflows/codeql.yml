@@ -1,0 +1,45 @@
+name: CodeQL
+
+# Phase 19: CodeQL Go analysis. Hosted execution requires GitHub
+# Advanced Security / repo enablement (maintainer/hosted prerequisite);
+# this workflow defines the intended configuration only — a green local
+# YAML parse does NOT claim hosted scans ran.
+on:
+  push:
+    branches: [develop/security-v2, main]
+  pull_request:
+  schedule:
+    - cron: "23 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - uses: github/codeql-action/init@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          languages: go
+          build-mode: manual
+
+      - name: Build for CodeQL
+        run: go build ./...
+
+      - uses: github/codeql-action/analyze@bd1677e6543e453c6fa94c1e3b3227af5a7d69d6 # v3.39.6
+        with:
+          category: "/language:go"

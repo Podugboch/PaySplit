@@ -23,6 +23,13 @@ type Beneficiary struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 	DeletedAt     *time.Time `json:"-"`
+	// Phase 16 destination binding: version increments on every
+	// material (bank/account) change; digest is keyed HMAC material,
+	// never serialized.
+	FirstSeenAt          time.Time  `json:"first_seen_at"`
+	DestinationVersion   int        `json:"destination_version"`
+	DestinationChangedAt *time.Time `json:"destination_changed_at,omitempty"`
+	DestinationDigest    string     `json:"-"`
 }
 
 // Beneficiary errors.
@@ -31,4 +38,7 @@ var (
 	ErrProviderUnavailable = errors.New("banking provider is not configured")
 	ErrInvalidAccount      = errors.New("invalid bank account")
 	ErrDuplicate           = errors.New("beneficiary already exists")
+	// Phase 16 risk holds on the beneficiary lifecycle (enforce mode).
+	ErrRiskHold    = errors.New("beneficiary: risk hold")
+	ErrRiskBlocked = errors.New("beneficiary: risk blocked")
 )

@@ -1,0 +1,134 @@
+name: Release (proposed, not yet operational)
+
+# Phase 19 PROPOSAL — artifact signing/provenance mechanics.
+# Status: workflow definition only. No release has been produced with it,
+# no real signing identity exists yet, and hosted execution requires
+# maintainer prerequisites that are NOT satisfied by this file alone:
+#   * a GitHub Environment named "release" (reviewers/branch policy are
+#     configured host-side; environment protection cannot be declared
+#     into existence from YAML),
+#   * a Sigstore keyless trust policy: OIDC issuer
+#     https://token.actions.githubusercontent.com, this repository, the
+#     workflow ref refs/tags/v* only, environment "release". Verifiers
+#     MUST pin that identity — an arbitrary valid signature from any
+#     other identity is rejected by policy (documented in the Phase 19
+#     implementation report),
+#   * a downstream verifier decision: today no deployment platform in
+#     this repo verifies signatures, so signing provides transparency /
+#     tamper-evidence, NOT deployment enforcement.
+# Final acceptance §C: a tag alone is NOT proof of approved source.
+# Before real signing is enabled, ALL of the following hosted
+# prerequisites are mandatory (none can be declared from this file):
+#   * Tag protection: a repository ruleset restricting refs/tags/v*
+#     creation/movement to maintainers, requiring an annotated tag on a
+#     commit reachable from the protected release branch.
+#   * Environment "release" with required reviewers (approval gate).
+#   * Required status checks on the exact tagged commit (the CI
+#     `verify` and `container` jobs green for that SHA) — a branch-level
+#     green check on a different SHA does not authorize signing.
+#   * Verifier policy pinning issuer + this repository + this workflow
+#     file + refs/tags/v* + the approved artifact digest (see the
+#     Phase 19 final acceptance addendum §C for the synthetic tests).
+# The in-workflow assertions below fail closed on repository/ref/tag
+# mismatches and on HEAD != the triggering SHA, but they cannot prove
+# the hosted prerequisites above — that proof is the ruleset/environment
+# configuration plus the verifier's identity checks.
+# Triggers: manual dispatch (mechanics test only; the verifier policy
+# rejects non-tag refs, so a dispatch signature is unusable for release)
+# or a v* tag. Never PRs, never branch pushes.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # Sigstore keyless OIDC only; no stored signing key exists
+    steps:
+      # Fail-closed release-boundary assertions BEFORE any source code is
+      # built in the privileged (id-token) context: expected repository,
+      # strict vX.Y.Z tag format (manual dispatch is mechanics-testing
+      # only and is rejected here for signing unless --allow-mechanics
+      # is set by a maintainer editing this file), using only
+      # maintainer-controlled workflow context values, never PR content.
+      - name: Assert release boundary (repository, tag, exact commit)
+        run: |
+          set -eu
+          if [ "$GITHUB_REPOSITORY" != "Podugboch/PaySplit" ]; then echo "unexpected repository"; exit 1; fi
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "workflow_dispatch is mechanics-testing only; refusing to sign"; exit 1
+          fi
+          if ! printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then echo "tag does not match vX.Y.Z"; exit 1; fi
+          echo "release boundary ok: repo=$GITHUB_REPOSITORY tag=$GITHUB_REF_NAME sha=$GITHUB_SHA"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Assert checked-out HEAD is the exact triggering commit
+        run: |
+          set -eu
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$GITHUB_SHA" ]; then echo "HEAD $head != triggered SHA $GITHUB_SHA"; exit 1; fi
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: Build release binaries (container flags)
+        run: |
+          mkdir -p dist
+          for bin in api worker supervisor recovery-clear recovery-verify audit-anchor; do
+            CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o dist/paysplit-$bin ./cmd/$bin
+          done
+          (cd dist && sha256sum paysplit-api paysplit-worker paysplit-supervisor > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Install cosign (pinned release; installer verifies its checksum)
+        uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
+        with:
+          cosign-release: "v3.1.6"
+
+      # Checkpoint condition B (fail-closed containment): signing is
+      # DISABLED unless a maintainer has (1) implemented every hosted
+      # prerequisite documented at the top of this file (protected tags,
+      # release environment reviewers, required checks on the exact
+      # commit, verifier policy) AND (2) deliberately set the repository
+      # variable ENABLE_RELEASE_SIGNING=true. With the variable unset
+      # (the default), this step is skipped and no signature — real or
+      # otherwise — is produced; the workflow has no publish step at all.
+      - name: Keyless-sign the checksum file (Sigstore bundle)
+        if: vars.ENABLE_RELEASE_SIGNING == 'true'
+        run: |
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+
+      - name: Report signing containment state
+        run: |
+          if [ "$ENABLE_RELEASE_SIGNING" != "true" ]; then echo "RELEASE SIGNING DISABLED (ENABLE_RELEASE_SIGNING is not 'true'): building only, no signature will be produced and nothing will be uploaded as a signed release artifact."; fi
+        env:
+          ENABLE_RELEASE_SIGNING: ${{ vars.ENABLE_RELEASE_SIGNING }}
+
+      - name: Upload signed artifacts (workflow artifacts only; no registry/release publish)
+        if: vars.ENABLE_RELEASE_SIGNING == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: paysplit-release-${{ github.ref_name }}
+          path: |
+            dist/paysplit-api
+            dist/paysplit-worker
+            dist/paysplit-supervisor
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+          if-no-files-found: error
+          retention-days: 90

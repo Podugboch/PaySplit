@@ -153,7 +153,8 @@ func TestSalaryIdLifecycle_FailureRestoreAndRetry(t *testing.T) {
 		t.Fatalf("identified after failure restore=%d, want 50000000 (fully restored)", ident)
 	}
 	payoutID := salaryQueryString(t, h, `SELECT id::text FROM payouts LIMIT 1`)
-	st, resp := h.apiPost(t, "/v1/payouts/"+payoutID+"/retry", token, map[string]any{},
+	retryIntent := h.p14ApproveFor(t, token, "payout.retry.highrisk", payoutID, "life-retry-intent-1")
+	st, resp := h.apiPost(t, "/v1/payouts/"+payoutID+"/retry", token, map[string]any{"approval_intent_id": retryIntent},
 		map[string]string{"Idempotency-Key": "life-retry-1"})
 	if st != http.StatusAccepted {
 		t.Fatalf("retry status=%d resp=%v", st, resp)

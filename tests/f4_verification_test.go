@@ -173,8 +173,10 @@ func TestF4AdminVerifyEndpointRequiresEvidence(t *testing.T) {
 	}
 	// Scoped evidence through the endpoint authorizes.
 	expires := time.Now().Add(30 * 24 * time.Hour).Format(time.RFC3339)
+	verifyIntent := h.p14ApproveFor(t, adminToken, "routing.verify", "monnify", "f4-verify-1")
 	status, resp, _ := h.do("POST", "/v1/admin/routing/providers/monnify/verify", map[string]any{
-		"environment": "production", "capability": "transfer_initiation",
+		"approval_intent_id": verifyIntent,
+		"environment":        "production", "capability": "transfer_initiation",
 		"method": "sandbox_disbursement_test", "result": "passed",
 		"evidence_ref": "sandbox-report-transfer-1", "expires_at": expires,
 	}, adminToken, nil)
