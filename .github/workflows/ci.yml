@@ -101,9 +101,9 @@ jobs:
       - name: Toolchain version parity (go.mod vs Dockerfile builder)
         run: |
           modv=$(awk '/^go /{print $2; exit}' go.mod)
-          dockv=$(grep -oE 'golang:[^@[:space:]]+' Dockerfile | head -1 | cut -d: -f2)
+          dockv=$(sed -nE 's/^FROM golang:([0-9]+\.[0-9]+\.[0-9]+)(-[[:alnum:]._-]+)?@sha256:[0-9a-f]{64} AS build$/\1/p' Dockerfile)
           echo "go.mod=$modv Dockerfile=$dockv"
-          if [ "$modv" != "$dockv" ]; then echo "toolchain version mismatch"; exit 1; fi
+          if [ -z "$modv" ] || [ -z "$dockv" ] || [ "$modv" != "$dockv" ]; then echo "toolchain version mismatch"; exit 1; fi
 
       # hadolint v2.16.1 (Haskell) takes -t/--failure-threshold, not
       # --severity. DL3018 (apk version pinning) is ignored narrowly:
