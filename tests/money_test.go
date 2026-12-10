@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -144,7 +143,7 @@ func TestConcurrentDepositProcessing(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			errs[i] = h.app.Payout.ProcessSalaryDeposit(context.Background(), id)
+			errs[i] = h.app.Payout.ProcessSalaryDeposit(h.ctx, id)
 		}(i)
 	}
 	wg.Wait()
@@ -201,8 +200,9 @@ func TestPayoutRetryWithIdempotency(t *testing.T) {
 	if err := h.db.Pool.QueryRow(h.ctx, `SELECT id FROM payouts LIMIT 1`).Scan(&payoutID); err != nil {
 		t.Fatal(err)
 	}
+	retryIntent := h.p14ApproveFor(t, token, "payout.retry.highrisk", payoutID, "money-retry-intent-1")
 	headers := map[string]string{"Idempotency-Key": "retry-key-1"}
-	status, resp, _ := h.do("POST", "/v1/payouts/"+payoutID+"/retry", map[string]any{}, token, headers)
+	status, resp, _ := h.do("POST", "/v1/payouts/"+payoutID+"/retry", map[string]any{"approval_intent_id": retryIntent}, token, headers)
 	if status != http.StatusAccepted {
 		t.Fatalf("retry status %d: %v", status, resp)
 	}
@@ -235,6 +235,8 @@ func TestConcurrentPayoutRetriesReserveOnce(t *testing.T) {
 	}
 	uid, _ := uuid.Parse(userID)
 	pid, _ := uuid.Parse(payoutID)
+	retryIntent := h.p14ApproveFor(t, token, "payout.retry.highrisk", payoutID, "money-conc-retry-1")
+	_ = retryIntent
 
 	var wg sync.WaitGroup
 	results := make([]error, 2)
@@ -242,7 +244,7 @@ func TestConcurrentPayoutRetriesReserveOnce(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, results[i] = h.app.Payout.RetryPayout(context.Background(), uid, pid)
+			_, results[i] = h.app.Payout.RetryPayoutWithApproval(h.ctx, uid, pid, mustUUID(t, retryIntent))
 		}(i)
 	}
 	wg.Wait()
@@ -360,7 +362,7 @@ func TestLedgerInvariants(t *testing.T) {
 
 	err = h.db.WithTx(h.ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		_, err := svc.Post(h.ctx, tx, ledger.PostRequest{
-			Reference: "unbalanced-1", Kind: "test", Description: "unbalanced",
+			Reference: "unbalanced-1", Kind: "deposit", Description: "unbalanced",
 			Postings: []ledger.Posting{
 				{AccountID: clearing.ID, Direction: ledger.Debit, Amount: 100},
 				{AccountID: payable.ID, Direction: ledger.Credit, Amount: 99},
@@ -372,12 +374,25 @@ func TestLedgerInvariants(t *testing.T) {
 		t.Fatalf("expected unbalanced error, got %v", err)
 	}
 
+	// Phase 18: postings must match an operation profile bound to a
+	// durable deposit row; seed one (amount 100) for this user.
+	_, _, balUserID := h.registerAndLogin("ledger-invariants@example.com")
+	var depID, walletAcct uuid.UUID
+	if err := h.db.Pool.QueryRow(h.ctx, `INSERT INTO salary_deposits (user_id, amount_kobo, provider, provider_reference)
+		VALUES ($1, 100, 'paystack', 'ledger-invariants-dep') RETURNING id`, balUserID).Scan(&depID); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Pool.QueryRow(h.ctx, `SELECT la.id FROM ledger_accounts la JOIN wallets w ON w.id = la.wallet_id
+		WHERE w.user_id = $1 AND w.type = 'collection'`, balUserID).Scan(&walletAcct); err != nil {
+		t.Fatal(err)
+	}
+	balRef := "deposit:" + depID.String()
 	err = h.db.WithTx(h.ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
 		_, err := svc.Post(h.ctx, tx, ledger.PostRequest{
-			Reference: "balanced-1", Kind: "test", Description: "balanced",
+			Reference: balRef, Kind: "deposit", Description: "balanced",
 			Postings: []ledger.Posting{
 				{AccountID: clearing.ID, Direction: ledger.Debit, Amount: 100},
-				{AccountID: payable.ID, Direction: ledger.Credit, Amount: 100},
+				{AccountID: walletAcct, Direction: ledger.Credit, Amount: 100},
 			},
 		})
 		return err
@@ -386,13 +401,13 @@ func TestLedgerInvariants(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Posted entries are immutable, even for the database owner.
-	if _, err := h.db.Pool.Exec(h.ctx, `UPDATE ledger_entries SET amount_kobo = 1 WHERE transaction_id = (SELECT id FROM ledger_transactions WHERE reference = 'balanced-1')`); err == nil {
+	if _, err := h.db.Pool.Exec(h.ctx, `UPDATE ledger_entries SET amount_kobo = 1 WHERE transaction_id = (SELECT id FROM ledger_transactions WHERE reference = $1)`, balRef); err == nil {
 		t.Fatal("expected immutability trigger to reject UPDATE")
 	}
 
 	// Reversals post the exact opposite entries and restore balances.
 	err = h.db.WithTx(h.ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		_, err := svc.Reverse(h.ctx, tx, "balanced-1", "balanced-1-reversal", "audit test")
+		_, err := svc.Reverse(h.ctx, tx, balRef, "balanced-1-reversal", "audit test")
 		return err
 	})
 	if err != nil {
@@ -406,7 +421,7 @@ func TestLedgerInvariants(t *testing.T) {
 	}
 	// The same transaction cannot be reversed twice.
 	err = h.db.WithTx(h.ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
-		_, err := svc.Reverse(h.ctx, tx, "balanced-1", "balanced-1-reversal-2", "audit test")
+		_, err := svc.Reverse(h.ctx, tx, balRef, "balanced-1-reversal-2", "audit test")
 		return err
 	})
 	if !errors.Is(err, ledger.ErrAlreadyReversed) {

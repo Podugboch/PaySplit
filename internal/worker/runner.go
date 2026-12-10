@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Podugboch/PaySplit/internal/database"
+	"github.com/Podugboch/PaySplit/internal/recovery"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -32,8 +33,26 @@ type Runner struct {
 	heartbeat    time.Duration
 	drainTimeout time.Duration
 	jobTimeout   time.Duration
+	onLeaseLost  func(Authority)
 	log          *slog.Logger
 	wg           sync.WaitGroup
+	gate         *recovery.Gate
+}
+
+// WithRecoveryGate installs the Phase 20 quarantine gate: while the
+// database is quarantined, financial job types are deferred (attempts
+// preserved) instead of executed. Non-financial jobs (integrity monitor,
+// notifications) proceed so verification can run during quarantine.
+func (r *Runner) WithRecoveryGate(g *recovery.Gate) *Runner {
+	r.gate = g
+	return r
+}
+
+// WithLeaseLostHook registers a best-effort observer invoked when a
+// running job loses its lease (used for throttled protected audit).
+func (r *Runner) WithLeaseLostHook(fn func(Authority)) *Runner {
+	r.onLeaseLost = fn
+	return r
 }
 
 // WithJobTimeout bounds each handler execution (0 = no explicit timeout;
@@ -130,16 +149,46 @@ func (r *Runner) RunOnce(ctx context.Context) (bool, error) {
 		_ = r.queue.Fail(ctx, r.db, job.ID, r.workerID, job.FencingToken, err, job.Attempts, job.MaxAttempts)
 		return true, err
 	}
+	// Phase 20 quarantine: financial jobs are deferred (attempts preserved)
+	// while the database is in recovery quarantine. The claim above is
+	// released via the fenced Defer; the handler never runs, so no provider
+	// call, reservation, or credit can happen from a restored snapshot.
+	if r.gate != nil && recovery.IsFinancialJob(job.Type) {
+		if gerr := r.gate.RequireFinancialAllowed(ctx); gerr != nil {
+			deferCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			derr := r.queue.Defer(deferCtx, r.db, job.ID, r.workerID, job.FencingToken, time.Now().Add(30*time.Second))
+			cancel()
+			if derr != nil {
+				r.log.Warn("quarantine_defer_failed", "job_id", job.ID, "type", job.Type, "error", derr)
+				return true, derr
+			}
+			r.log.Info("job_deferred_quarantine", "job_id", job.ID, "type", job.Type)
+			return true, nil
+		}
+	}
 	r.log.Info("job_started", "job_id", job.ID, "type", job.Type, "attempt", job.Attempts, "fencing_token", job.FencingToken)
 
 	hbCtx, hbCancel := context.WithCancel(context.WithoutCancel(ctx))
-	go r.heartbeatLoop(hbCtx, job)
+	defer hbCancel()
+
+	// Phase 18: the handler runs under its durable claim authority.
+	// Lease loss cancels the handler context (cooperative containment);
+	// financial mutation boundaries re-validate authority in-tx, so
+	// cancellation is defence-in-depth, not the fencing mechanism.
+	handlerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.drainTimeout)
+	handlerCtx = ContextWithAuthority(handlerCtx, Authority{
+		JobID: job.ID, JobType: job.Type, WorkerID: r.workerID, FencingToken: job.FencingToken,
+	})
+	go r.heartbeatLoop(hbCtx, job, func() {
+		cancel()
+		if r.onLeaseLost != nil {
+			r.onLeaseLost(Authority{JobID: job.ID, JobType: job.Type, WorkerID: r.workerID, FencingToken: job.FencingToken})
+		}
+	})
 
 	// In-flight work is detached from shutdown so it can drain safely.
-	handlerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.drainTimeout)
 	err = r.invoke(handlerCtx, h, job.Payload)
 	cancel()
-	hbCancel()
 
 	// Completion writes are fenced and must not use the cancelled ctx.
 	finishCtx, finishCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -158,7 +207,7 @@ func (r *Runner) RunOnce(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-func (r *Runner) heartbeatLoop(ctx context.Context, job *Job) {
+func (r *Runner) heartbeatLoop(ctx context.Context, job *Job, onLost func()) {
 	ticker := time.NewTicker(r.heartbeat)
 	defer ticker.Stop()
 	for {
@@ -169,6 +218,9 @@ func (r *Runner) heartbeatLoop(ctx context.Context, job *Job) {
 			if err := r.queue.Heartbeat(ctx, r.db, job.ID, r.workerID, job.FencingToken, r.lease); err != nil {
 				r.log.Warn("worker_heartbeat_failed", "job_id", job.ID, "error", err)
 				if errors.Is(err, ErrLeaseLost) {
+					if onLost != nil {
+						onLost()
+					}
 					return
 				}
 			}

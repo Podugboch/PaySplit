@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/approvals"
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/httpx"
 	"github.com/Podugboch/PaySplit/internal/middleware"
 	"github.com/Podugboch/PaySplit/internal/money"
+	"github.com/Podugboch/PaySplit/internal/rbac"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -35,13 +37,21 @@ type Handler struct {
 	db            *database.DB
 	queue         Enqueuer
 	notifications notifier
+	rbacRepo      *rbac.Repository
+	approvals     *approvals.Service
 }
 
 // NewHandler builds the salary-identification HTTP handler. queue may be
 // nil (confirmation then enqueues no re-drive trigger — the deposit
 // remains eligible for the next process job / scheduler run).
+// SetStepUpVerifier wires Phase 15 execution evidence (app wiring).
+func (h *Handler) SetStepUpVerifier(v approvals.StepUpVerifier, requiredDefault bool) {
+	h.approvals.SetStepUp(v)
+	h.approvals.SetStepUpRequiredDefault(requiredDefault)
+}
+
 func NewHandler(svc *Service, db *database.DB, queue Enqueuer, notifications notifier) *Handler {
-	return &Handler{svc: svc, db: db, queue: queue, notifications: notifications}
+	return &Handler{svc: svc, db: db, queue: queue, notifications: notifications, rbacRepo: rbac.NewRepository(), approvals: approvals.NewService(db)}
 }
 
 // Routes mounts salary-identification endpoints (authenticated group).
@@ -305,36 +315,108 @@ func (h *Handler) confirmNonSalary(w http.ResponseWriter, r *http.Request) {
 }
 
 // AdminRoutes mounts admin-only salary-identification operational views.
-func (h *Handler) AdminRoutes(r chi.Router) {
+// AdminReadRoutes mounts salary-identification status reads.
+func (h *Handler) AdminReadRoutes(r chi.Router) {
 	r.Get("/admin/salary-identification/status", h.adminStatus)
-	r.Put("/admin/salary-identification/suspension", h.setSuspension)
+}
+
+// SuspendRoutes mounts the suspension toggle. Direction-specific
+// authorization (salary:suspend vs salary:resume) is enforced in-tx by
+// setSuspended below; the router mount carries no permission middleware
+// for this path because both directions share it.
+func (h *Handler) SuspendRoutes(r chi.Router) {
+	r.Put("/admin/salary-identification/suspension", h.setSuspendedDirection())
+}
+
+// ResumeRoutes is intentionally empty: resume travels the same path and
+// is authorized in-tx (see SuspendRoutes note).
+func (h *Handler) ResumeRoutes(r chi.Router) {}
+
+func (h *Handler) setSuspendedDirection() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req suspensionRequest
+		if err := httpx.Decode(w, r, &req); err != nil {
+			httpx.Error(w, http.StatusBadRequest, "invalid_request", "Request body is not valid JSON.")
+			return
+		}
+		want := req.Suspended
+		uid := middleware.UserID(r.Context())
+		perm := rbac.PermSalarySuspend
+		if !want {
+			perm = rbac.PermSalaryResume
+		}
+		if !want && req.ApprovalIntentID == nil {
+			httpx.Error(w, http.StatusBadRequest, "approval_required", "Resuming distribution requires an approved salary.resume intent (maker-checker).")
+			return
+		}
+		err := h.db.WithTx(r.Context(), pgx.TxOptions{}, func(tx pgx.Tx) error {
+			if err := h.rbacRepo.CheckInTx(r.Context(), tx, uid, perm); err != nil {
+				return err
+			}
+			if !want {
+				var execSID *uuid.UUID
+				if pr, ok := middleware.PrincipalFrom(r.Context()); ok && pr.SessionID != uuid.Nil {
+					sid := pr.SessionID
+					execSID = &sid
+				}
+				// Consume the approval atomically inside the same tx.
+				// Generation binding (§M): the intent must have been
+				// approved against the CURRENT suspension generation —
+				// a newer emergency suspension invalidates older approvals.
+				gen, gerr := h.svc.SuspensionGeneration(r.Context(), tx)
+				if gerr != nil {
+					return gerr
+				}
+				if err := h.approvals.ConsumeForResumeX(r.Context(), tx, *req.ApprovalIntentID, uid, gen, execSID); err != nil {
+					return err
+				}
+			}
+			actor := "admin:" + uid.String()
+			if err := h.svc.SetAutoDistributionSuspended(r.Context(), tx, req.Suspended, actor, req.Reason); err != nil {
+				return err
+			}
+			var sid *uuid.UUID
+			if p, ok := middleware.PrincipalFrom(r.Context()); ok && p.SessionID != uuid.Nil {
+				sid = &p.SessionID
+			}
+			return rbac.AppendAudit(r.Context(), tx, rbac.AuditEvent{
+				ActorID: &uid, ActorType: "admin", SessionID: sid, Permission: perm,
+				Action: "salary.suspension.set", TargetType: "salary_suspension", TargetID: "global",
+				Outcome: rbac.AuditSuccess, ReasonCode: "operator", RequestID: middleware.RequestIDFrom(r),
+				IP:       middleware.ClientIP(r),
+				Metadata: map[string]any{"permission": perm, "new_status": req.Suspended, "reason": req.Reason},
+			})
+		})
+		if err != nil {
+			if errors.Is(err, rbac.ErrForbidden) {
+				httpx.Error(w, http.StatusForbidden, "forbidden", "You do not have permission to perform this action.")
+				return
+			}
+			if errors.Is(err, approvals.ErrInvalidState) || errors.Is(err, approvals.ErrExpired) || errors.Is(err, approvals.ErrDuplicate) {
+				httpx.Error(w, http.StatusConflict, "approval_invalid", "The approval intent is not valid for this operation.")
+				return
+			}
+			salaryErr(w, err)
+			return
+		}
+		httpx.JSON(w, http.StatusOK, map[string]any{"data": map[string]any{
+			"suspended": req.Suspended, "reason": req.Reason, "updated_by": "admin:" + uid.String(),
+		}})
+	}
 }
 
 type suspensionRequest struct {
 	Suspended bool   `json:"suspended"`
 	Reason    string `json:"reason"`
+	// ApprovalIntentID is required to RESUME (Phase 14 dual): an APPROVED
+	// salary.resume intent created by a different maker. Resuming without
+	// one fails closed; suspending needs none (asymmetric emergency).
+	ApprovalIntentID *uuid.UUID `json:"approval_intent_id,omitempty"`
 }
 
-// setSuspension toggles the durable DB-coordinated global suspension
-// (Phase 10D.1). Deposit crediting and manual execution are unaffected;
-// automatic + scheduled distributions fail closed while set.
+// setSuspension delegates to the direction-aware handler.
 func (h *Handler) setSuspension(w http.ResponseWriter, r *http.Request) {
-	var req suspensionRequest
-	if err := httpx.Decode(w, r, &req); err != nil {
-		httpx.Error(w, http.StatusBadRequest, "invalid_request", "Request body is not valid JSON.")
-		return
-	}
-	actor := "admin:" + middleware.UserID(r.Context()).String()
-	err := h.db.WithTx(r.Context(), pgx.TxOptions{}, func(tx pgx.Tx) error {
-		return h.svc.SetAutoDistributionSuspended(r.Context(), tx, req.Suspended, actor, req.Reason)
-	})
-	if err != nil {
-		salaryErr(w, err)
-		return
-	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"data": map[string]any{
-		"suspended": req.Suspended, "reason": req.Reason, "updated_by": actor,
-	}})
+	h.setSuspendedDirection()(w, r)
 }
 
 // adminStatus returns the activation-reconciliation report (read-only).

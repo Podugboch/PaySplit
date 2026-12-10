@@ -14,7 +14,7 @@ func sqlOpen(databaseURL string) (*sql.DB, error) {
 		return nil, fmt.Errorf("open migration connection: %w", err)
 	}
 	if err := db.Ping(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, fmt.Errorf("ping migration connection: %w", err)
 	}
 	return db, nil

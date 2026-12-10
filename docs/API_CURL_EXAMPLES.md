@@ -247,3 +247,28 @@ Full schemas, error codes, and every endpoint: `docs/openapi.yaml` and
 `postman/PaySplit.postman_collection.json` (+ environment template
 `postman/PaySplit.postman_environment.json` — import both, set
 `baseUrl`, paste *your* tokens into the secret variables locally).
+
+## 7. MFA & step-up (Phase 15)
+
+```sh
+# Enroll TOTP (password re-entry required). Response contains the
+# otpauth_uri (show once to the user) and factor_id.
+curl -s -X POST "$BASE/v1/auth/mfa/enroll-totp" -H "Authorization: Bearer $ACCESS" \
+  -H 'Content-Type: application/json' -d '{"label":"Phone","current_password":"..."}'
+
+# Activate with the first 6-digit code; recovery codes are returned ONCE here.
+curl -s -X POST "$BASE/v1/auth/mfa/enroll-totp/verify" -H "Authorization: Bearer $ACCESS" \
+  -H 'Content-Type: application/json' -d '{"factor_id":"<uuid>","code":"123456"}'
+
+# Multi-stage login: POST /v1/auth/login may return
+# {"data":{"mfa_required":true,"challenge":"<raw>","purpose":"login","ttl_seconds":300}}
+# Complete it (no bearer token exists yet):
+curl -s -X POST "$BASE/v1/auth/mfa/login/complete-totp" -H 'Content-Type: application/json' \
+  -d '{"challenge":"<raw>","factor_id":"<uuid>","code":"123456"}'
+
+# Operation-bound step-up for an approval decision:
+# 1) GET the intent, compute/receive its hash (intent_hash) server-side.
+# 2) POST /v1/auth/mfa/stepup/initiate {"operation_type":"salary.resume","operation_digest":"<intent_hash>","intent_hash":"<intent_hash>","intent_id":"<uuid>"}
+# 3) POST /v1/auth/mfa/stepup/complete {"challenge":"<raw>","operation_digest":"<intent_hash>","intent_hash":"<intent_hash>","factor_id":"<uuid>","code":"123456"}
+# 4) POST /v1/approvals/intents/<id>/approve {"reason":"reviewed"}
+```

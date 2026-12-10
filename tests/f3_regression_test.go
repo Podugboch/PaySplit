@@ -158,8 +158,9 @@ func TestF3ExplicitUserRetryAfterTerminalFailure(t *testing.T) {
 	if n := h.monnify.transferCallCount(); n != 0 {
 		t.Fatalf("monnify calls = %d, want 0 (no automatic failover)", n)
 	}
-	// Explicit user retry through the public API.
-	if _, err := h.app.Payout.RetryPayout(h.ctx, uuid.MustParse(userID), pid); err != nil {
+	// Explicit user retry through the public API (Phase 14 dual-gated).
+	retryIntent := h.p14ApproveFor(t, token, "payout.retry.highrisk", payoutID, "f3-retry-intent-1")
+	if _, err := h.app.Payout.RetryPayoutWithApproval(h.ctx, uuid.MustParse(userID), pid, mustUUID(t, retryIntent)); err != nil {
 		t.Fatalf("retry: %v", err)
 	}
 	// The queued manual_retry job must be marked as an explicit retry.

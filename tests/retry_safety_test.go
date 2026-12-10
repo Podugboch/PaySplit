@@ -1,7 +1,6 @@
 package tests
 
 import (
-	"context"
 	"net/http"
 	"sync"
 	"testing"
@@ -54,13 +53,15 @@ func TestConcurrentRetriesDebitAndSubmitOnce(t *testing.T) {
 		t.Fatalf("status = %s, want failed", s)
 	}
 	uid := uuid.MustParse(userID)
+	ownerTok, _ := h.login("retry-concurrent@example.com")
+	retryIntent := h.p14ApproveFor(t, ownerTok, "payout.retry.highrisk", payoutID, "retry-conc-intent-1")
 	var wg sync.WaitGroup
 	errs := make([]error, 4)
 	for i := range errs {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, errs[i] = h.app.Payout.RetryPayout(context.Background(), uid, pid)
+			_, errs[i] = h.app.Payout.RetryPayoutWithApproval(h.ctx, uid, pid, mustUUID(t, retryIntent))
 		}(i)
 	}
 	wg.Wait()
@@ -135,13 +136,18 @@ func TestRetryBlockedByContradictoryDiscrepancyUntilResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	adminToken, _ := h.login("retry-contra@example.com")
+	resolveIntent := h.p14ApproveFor(t, adminToken, "discrepancy.resolve", discID, "retry-resolve-1")
 	status, _, _ = h.do("POST", "/v1/admin/discrepancies/"+discID+"/resolve", map[string]any{
 		"status": "resolved", "resolution": "provider confirmed original transfer never executed; manual retry authorized",
+		"approval_intent_id": resolveIntent,
 	}, adminToken, nil)
 	if status != http.StatusOK {
 		t.Fatalf("resolve status = %d, want 200", status)
 	}
-	if _, err := h.app.Payout.RetryPayout(h.ctx, uuid.MustParse(userID), pid); err != nil {
+	// Owner session was revoked by the promotion bump; re-login for a live one.
+	ownerTok2, _ := h.login("retry-contra@example.com")
+	retryIntent2 := h.p14ApproveFor(t, ownerTok2, "payout.retry.highrisk", payoutID, "retry-after-resolve-1")
+	if _, err := h.app.Payout.RetryPayoutWithApproval(h.ctx, uuid.MustParse(userID), pid, mustUUID(t, retryIntent2)); err != nil {
 		t.Fatalf("retry after resolution: %v", err)
 	}
 	h.drainJobs()

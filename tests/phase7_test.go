@@ -304,14 +304,14 @@ func TestPhase7BackupRestoreIsolated(t *testing.T) {
 		// ("server version mismatch"). A PG16 server also dumps cleanly
 		// with newer clients, so this direction is safe everywhere.
 		cfg := embeddedpostgres.DefaultConfig().
-			Version(embeddedpostgres.V16).
+			Version(embeddedpostgres.V18).
 			Port(uint32(port)).
 			Database("postgres").
 			Username("postgres").
 			Password("postgres").
 			RuntimePath(filepath.Join(root, name+"-runtime")).
 			DataPath(filepath.Join(root, name+"-data")).
-			CachePath(cachePath).
+			CachePath(pgCachePathForVersion(cachePath)).
 			Logger(io.Discard)
 		pg := embeddedpostgres.NewDatabase(cfg)
 		if err := pg.Start(); err != nil {

@@ -20,6 +20,16 @@ type Sender interface {
 	Send(ctx context.Context, from, to, subject, body string) error
 }
 
+// defaultSecureClient is the Phase 17 outbound email client: bounded
+// timeout and no redirect following (credentials must never be
+// forwarded to a redirect destination).
+var defaultSecureClient = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // LogSender records email metadata without the body (which can contain
 // one-time tokens). Development email inspection should use Mailpit/SMTP.
 type LogSender struct{ Logger *slog.Logger }
@@ -104,7 +114,7 @@ func (r ResendSender) Send(ctx context.Context, from, to, subject, body string) 
 	}
 	client := r.Client
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultSecureClient
 	}
 	payload, err := json.Marshal(map[string]any{
 		"from": from, "to": []string{to}, "subject": subject, "text": body,
@@ -147,7 +157,7 @@ func (r BrevoSender) Send(ctx context.Context, from, to, subject, body string) e
 	}
 	client := r.Client
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = defaultSecureClient
 	}
 	endpoint := r.BaseURL
 	if endpoint == "" {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Podugboch/PaySplit/internal/database"
+	"github.com/Podugboch/PaySplit/internal/recovery"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 )
@@ -22,7 +23,12 @@ type Service struct {
 	repo  *Repository
 	queue Enqueuer
 	log   *slog.Logger
+	gate  *recovery.Gate
 }
+
+// SetRecoveryGate installs the Phase 20 quarantine gate: RunDue refuses to
+// claim/enqueue distributions while quarantined.
+func (s *Service) SetRecoveryGate(g *recovery.Gate) { s.gate = g }
 
 // NewService wires schedules.
 func NewService(db *database.DB, repo *Repository, queue Enqueuer, log *slog.Logger) *Service {
@@ -122,11 +128,25 @@ func (s *Service) Delete(ctx context.Context, userID, id uuid.UUID) error {
 // lock plus next_run_at advance makes duplicate execution impossible even with
 // multiple scheduler instances.
 func (s *Service) RunDue(ctx context.Context, limit int) (int, error) {
+	if s.gate != nil {
+		if err := s.gate.RequireFinancialAllowed(ctx); err != nil {
+			return 0, err
+		}
+	}
 	if s.queue == nil {
 		return 0, errors.New("scheduler: no job queue configured")
 	}
 	claimed := 0
 	err := s.db.RetryTx(ctx, pgx.TxOptions{}, 3, func(tx pgx.Tx) error {
+		// Final acceptance §D race 7: FOR SHARE inside the claim tx so a
+		// quarantine activating after the entry check cannot claim and
+		// enqueue distributions (claimed schedules are not silently
+		// advanced during quarantine; they remain due after clearance).
+		if s.gate != nil {
+			if err := s.gate.RequireFinancialAllowedTx(ctx, tx); err != nil {
+				return err
+			}
+		}
 		now := time.Now().UTC()
 		due, err := s.repo.ClaimDue(ctx, tx, now, limit)
 		if err != nil {

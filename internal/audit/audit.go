@@ -4,6 +4,7 @@ package audit
 import (
 	"context"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 
@@ -43,6 +44,12 @@ func Record(ctx context.Context, q database.Querier, e Entry) error {
 // Middleware records every authenticated mutating request without capturing
 // bodies (which may contain secrets).
 func Middleware(db *database.DB, log *slog.Logger) func(http.Handler) http.Handler {
+	return MiddlewareWithProxies(db, log, nil)
+}
+
+// MiddlewareWithProxies is Middleware with trusted-proxy CIDRs for client
+// IP attribution (nil preserves RemoteAddr-only attribution).
+func MiddlewareWithProxies(db *database.DB, log *slog.Logger, proxies []*net.IPNet) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
@@ -62,7 +69,7 @@ func Middleware(db *database.DB, log *slog.Logger) func(http.Handler) http.Handl
 			}
 			entry := Entry{
 				ActorID: actor, Action: r.Method + " " + r.URL.Path, Entity: entityName,
-				IP: middleware.ClientIP(r), UserAgent: r.UserAgent(),
+				IP: middleware.ClientIPTrusted(r, proxies), UserAgent: r.UserAgent(),
 				Metadata: map[string]any{"status": sw.status, "request_id": middleware.RequestIDFrom(r)},
 			}
 			if err := Record(r.Context(), db.Pool, entry); err != nil {

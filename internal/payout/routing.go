@@ -40,16 +40,17 @@ func (s *Service) transferServiceFor(provider string) (gateway.TransferService, 
 }
 
 type routeAttemptResult struct {
-	attempt         *PaymentAttempt
-	provider        string
-	mode            string
-	ben             routing.Beneficiary
-	existing        *PaymentIntent // owned already-submitted intent: reconcile only
-	noProv          bool
-	terminal        bool
-	derivedTerminal bool // previous outcome derived from a historical terminal attempt
-	contradictory   bool // contradictory evidence blocks any automatic submission
-	intentFailed    bool // intent was in failed state at evaluation (not reset by an explicit retry)
+	attempt           *PaymentAttempt
+	provider          string
+	mode              string
+	ben               routing.Beneficiary
+	existing          *PaymentIntent // owned already-submitted intent: reconcile only
+	noProv            bool
+	terminal          bool
+	derivedTerminal   bool // previous outcome derived from a historical terminal attempt
+	contradictory     bool // contradictory evidence blocks any automatic submission
+	intentFailed      bool // intent was in failed state at evaluation (not reset by an explicit retry)
+	blockedSubmission bool // Phase 16 submission reassessment blocked; payout failed in-tx, no provider call
 }
 
 // processPayoutRouted is the Phase 6 payout path. It preserves every
@@ -68,6 +69,9 @@ func (s *Service) processPayoutRouted(ctx context.Context, payoutID uuid.UUID, m
 		}
 		if res.terminal {
 			return nil
+		}
+		if res.blockedSubmission {
+			return nil // failed closed in-tx; never submit
 		}
 		if res.existing != nil {
 			return s.reconcileIntent(ctx, res.existing)
@@ -148,6 +152,21 @@ func (s *Service) submitRoutedTransfer(ctx context.Context, payoutID uuid.UUID, 
 	p, err := s.repo.GetByID(ctx, s.db.Pool, payoutID)
 	if err != nil {
 		return nil, true, err
+	}
+	// Phase 18: re-validate durable worker authority immediately
+	// before the external submission (short tx, nothing held across
+	// the HTTP call). A stale worker never submits; the persisted
+	// attempt remains for same-provider reconciliation.
+	if ferr := s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
+		// Phase 20 quarantine at the routed submission boundary
+		// (final acceptance §D: boundary advisory lock in-tx, not a
+		// pool read — this fence commit is the submission point).
+		return s.requireRecoveryClearedTx(ctx, tx)
+	}); ferr != nil {
+		return nil, true, ferr
 	}
 	transfer, terr := svc.InitiateTransfer(ctx, gateway.TransferRequest{
 		RecipientCode: recipientCode, AmountKobo: p.AmountKobo,
@@ -230,6 +249,9 @@ func (s *Service) routeAndCreateAttempt(ctx context.Context, payoutID uuid.UUID,
 	}
 	// Claim the payout exactly like the legacy path.
 	err = s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+		if err := s.fenceTarget(ctx, tx, "payout", payoutID); err != nil {
+			return err
+		}
 		p, err := s.repo.GetForUpdate(ctx, tx, payoutID)
 		if err != nil {
 			return err
@@ -267,6 +289,14 @@ func (s *Service) routeAndCreateAttempt(ctx context.Context, payoutID uuid.UUID,
 		}
 		intent = locked
 		out.intentFailed = intent.State == IntentFailed
+		// Final acceptance §D: no NEW routed attempt, routing decision
+		// effect, or provider funding reservation may be created while
+		// quarantined. Already-submitted intents returned above as
+		// `existing` (verification-only reconcile; settlement held in
+		// the terminal txs). The boundary lock linearizes vs activation.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
+			return err
+		}
 		// Ownership gate for any NEW attempt in the routed path (existing
 		// submitted intents reconciled above never reach here): tier >= 2
 		// (liveness-backed ownership evidence) is required to submit.
@@ -381,9 +411,10 @@ func (s *Service) routeAndCreateAttempt(ctx context.Context, payoutID uuid.UUID,
 			var contra bool
 			if err := tx.QueryRow(ctx, `SELECT EXISTS(
 				SELECT 1 FROM financial_discrepancies
-				WHERE kind = 'late_event_after_failover' AND entity_id = $1
+				WHERE ((kind = 'late_event_after_failover' AND entity_id = $1)
+			  OR (kind = 'webhook_payload_mismatch' AND (entity_id = $1 OR reference LIKE '%'||$2||'%')))
 				  AND status IN ('open', 'acknowledged'))`,
-				p.ID.String()).Scan(&contra); err == nil && contra {
+				p.ID.String(), p.Reference).Scan(&contra); err == nil && contra {
 				effectivePrev.Contradictory = true
 			}
 		}
@@ -451,6 +482,23 @@ func (s *Service) routeAndCreateAttempt(ctx context.Context, payoutID uuid.UUID,
 				return ierr
 			}
 			out.noProv = true
+			return nil
+		}
+		// Phase 16 submission-time reassessment (§C): durable
+		// authorization revalidation immediately before the intent
+		// transition that precedes the external provider call. A block
+		// fails the payout in this tx (funds reversed via the standard
+		// terminal path) and never reaches the provider.
+		if blocked, rerr := s.reassessForSubmission(ctx, tx, p, decision.SelectedProvider); rerr != nil {
+			return rerr
+		} else if blocked {
+			if ferr := s.failPayoutTx(ctx, tx, p, "Risk reassessment blocked provider submission."); ferr != nil {
+				return ferr
+			}
+			if terr := s.transitionIntent(ctx, tx, intent, IntentFailed, "worker", "risk reassessment blocked submission"); terr != nil {
+				return terr
+			}
+			out.blockedSubmission = true
 			return nil
 		}
 		// Failover continuation: reopen the failed intent in this tx.
@@ -634,6 +682,12 @@ func (s *Service) markAttemptTerminalFailed(ctx context.Context, payoutID uuid.U
 		_ = p
 		intent, err := s.repo.GetIntentByPayoutForUpdate(ctx, tx, payoutID)
 		if err != nil {
+			return err
+		}
+		// Final acceptance §D: terminal-failure marking releases the
+		// provider funding reservation — held during quarantine with the
+		// attempt preserved as submitted for post-clearance reconcile.
+		if err := s.requireRecoveryClearedTx(ctx, tx); err != nil {
 			return err
 		}
 		if intent.State == IntentSucceeded || intent.State == IntentFailed {

@@ -80,7 +80,10 @@ func (h *PasswordHasher) Verify(password, encoded string) bool {
 	if err != nil {
 		return false
 	}
-	got := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(want)))
+	if len(want) > 1024 {
+		return false // implausible decoded length: fail closed (also bounds the uint32 key length below)
+	}
+	got := argon2.IDKey([]byte(password), salt, iterations, memory, parallelism, uint32(len(want))) // #nosec G115 -- len(want) <= 1024 by the guard above
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 

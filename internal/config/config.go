@@ -3,7 +3,11 @@
 package config
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -37,8 +41,25 @@ type Config struct {
 	WorkerJobTimeout time.Duration
 	// OpsAlertWebhookURL receives operational alert POSTs (optional).
 	OpsAlertWebhookURL string
-	AutoMigrate        bool
-	RequestTimeout     time.Duration
+	// Phase 20 operational monitoring (all optional; enabling a directory
+	// requires its threshold to be explicitly set and positive).
+	BackupDir           string
+	BackupMaxAge        time.Duration
+	BackupSigningPubKey string
+	AuditAnchorDir      string
+	AuditAnchorMaxLag   time.Duration
+	AuditAnchorEnvID    string
+	// AuditAnchorEnforceSuspend: when true, a failed/stale audit anchor
+	// durably suspends automatic distribution (resume stays manual
+	// maker-checker; never auto-resumed). Default false = alert-only.
+	AuditAnchorEnforceSuspend bool
+	// Final acceptance §A: deployment-side signed recovery activation.
+	// Both are REQUIRED in production (fail-closed boot otherwise): a
+	// restored database's own cleared flag is never sufficient evidence.
+	RecoveryActivationFile   string
+	RecoveryActivationPubKey string
+	AutoMigrate              bool
+	RequestTimeout           time.Duration
 
 	JWTSecret     string
 	JWTIssuer     string
@@ -48,18 +69,37 @@ type Config struct {
 	RefreshPepper string
 
 	EmailVerificationRequired bool
-	PasswordMinLength         int
+	// WebAuthn relying-party configuration (Phase 15). RP ID must be the
+	// registrable domain of the serving origin; no production default is
+	// invented (empty + production + WebAuthn enabled = startup error via
+	// MFA validation below when factors are used; TOTP-only deployments
+	// may leave these empty).
+	WebAuthnRPID          string
+	WebAuthnRPDisplayName string
+	WebAuthnRPOrigins     []string
+	// MFARequiredForPrivileged: privileged roles (security_admin,
+	// finance_ops holders) must hold AAL2 sessions. Default false in dev;
+	// production validation requires explicit true OR documented opt-out.
+	MFARequiredForPrivileged bool
+	// PayloadRetentionEnabled permits destructive raw-payload purges
+	// (Phase 12). Default false: retention jobs must not delete until
+	// legal-hold/dispute policy is approved by the maintainer.
+	PayloadRetentionEnabled bool
+	PasswordMinLength       int
 
-	PaymentProvider       string
-	PaystackEnabled       bool
-	PaystackSecretKey     string
-	PaystackBaseURL       string
-	PaystackWebhookSecret string
-	PaystackPreferredBank string
+	PaymentProvider               string
+	PaystackEnabled               bool
+	PaystackSecretKey             string
+	PaystackBaseURL               string
+	PaystackWebhookSecret         string // whsec_ signing secret (new header scheme); empty = legacy-only
+	PaystackWebhookSecretPrevious string // previous whsec_ during rotation overlap
+	PaystackWebhookSigningMode    string // legacy|dual|modern (default dual)
+	PaystackPreferredBank         string
 
 	MonnifyEnabled                      bool
 	MonnifyAPIKey                       string
 	MonnifySecretKey                    string
+	MonnifySecretKeyPrevious            string
 	MonnifyContractCode                 string
 	MonnifyBaseURL                      string
 	MonnifySourceAccount                string
@@ -101,10 +141,11 @@ type Config struct {
 
 	KYCProvider string
 
-	BytidEnabled       bool
-	BytidAPIKey        string
-	BytidBaseURL       string
-	BytidWebhookSecret string
+	BytidEnabled               bool
+	BytidAPIKey                string
+	BytidBaseURL               string
+	BytidWebhookSecret         string
+	BytidWebhookSecretPrevious string
 
 	EmailProvider string
 	EmailFrom     string
@@ -117,16 +158,29 @@ type Config struct {
 
 	CORSAllowedOrigins []string
 
+	// TrustedProxyCIDRs lists reverse-proxy networks whose
+	// X-Forwarded-For header may be trusted for client IP attribution.
+	// Empty (default) trusts no proxy: RemoteAddr always wins.
+	TrustedProxyCIDRs []string
+
+	// DataEncryptionKeys is the Phase 12 field-encryption keyring:
+	// "kid:<base64-32-byte-key>" entries, comma-separated. Keys must be
+	// distinct from every other secret (validated in production).
+	DataEncryptionKeys       string
+	DataEncryptionCurrentKID string
+
 	RateLimitRPS   float64
 	RateLimitBurst int
 
-	WorkerConcurrency       int
-	WorkerPollInterval      time.Duration
-	WorkerLeaseDuration     time.Duration
-	WorkerHeartbeatInterval time.Duration
-	WorkerDrainTimeout      time.Duration
-	JobMaxAttempts          int
-	SchedulerInterval       time.Duration
+	WorkerConcurrency        int
+	WorkerPollInterval       time.Duration
+	WorkerLeaseDuration      time.Duration
+	WorkerHeartbeatInterval  time.Duration
+	WorkerDrainTimeout       time.Duration
+	JobMaxAttempts           int
+	SchedulerInterval        time.Duration
+	IntegrityMonitorMode     string
+	IntegrityMonitorInterval time.Duration
 
 	// DepositReconcileInterval controls how often Paystack transactions are
 	// listed to discover salary deposits whose webhook was missed.
@@ -198,14 +252,27 @@ func Load() (*Config, error) {
 
 		ShutdownTimeout: getDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
 
-		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		DBMaxConns:         int32(getInt("DB_MAX_CONNS", 10)),
-		DBMinConns:         int32(getInt("DB_MIN_CONNS", 1)),
-		DBStatementTimeout: getDuration("DB_STATEMENT_TIMEOUT", 30*time.Second),
-		WorkerJobTimeout:   getDuration("WORKER_JOB_TIMEOUT", 10*time.Minute),
-		OpsAlertWebhookURL: os.Getenv("OPS_ALERT_WEBHOOK_URL"),
-		AutoMigrate:        getBool("AUTO_MIGRATE", true),
-		RequestTimeout:     getDuration("REQUEST_TIMEOUT", 30*time.Second),
+		DatabaseURL: os.Getenv("DATABASE_URL"),
+		// Pre-conversion range guard (final acceptance §E): values
+		// outside int32-safe bounds are mapped to -1/-2 sentinels that
+		// validate() rejects, so an oversized env value can never wrap
+		// through the int32 conversion into an accepted small value.
+		DBMaxConns:                int32(dbConnsValue("DB_MAX_CONNS", 10, 10000)), // #nosec G115 -- pre-conversion range guard above + validate() below
+		DBMinConns:                int32(dbConnsValue("DB_MIN_CONNS", 1, 10000)),  // #nosec G115 -- pre-conversion range guard above + validate() below
+		DBStatementTimeout:        getDuration("DB_STATEMENT_TIMEOUT", 30*time.Second),
+		WorkerJobTimeout:          getDuration("WORKER_JOB_TIMEOUT", 10*time.Minute),
+		OpsAlertWebhookURL:        os.Getenv("OPS_ALERT_WEBHOOK_URL"),
+		BackupDir:                 os.Getenv("BACKUP_DIR"),
+		BackupMaxAge:              getDuration("BACKUP_MAX_AGE", 0),
+		BackupSigningPubKey:       os.Getenv("BACKUP_SIGNING_PUBKEY"),
+		AuditAnchorDir:            os.Getenv("AUDIT_ANCHOR_DIR"),
+		AuditAnchorMaxLag:         getDuration("AUDIT_ANCHOR_MAX_LAG", 0),
+		AuditAnchorEnvID:          os.Getenv("AUDIT_ANCHOR_ENV_ID"),
+		AuditAnchorEnforceSuspend: getBool("AUDIT_ANCHOR_ENFORCE_SUSPEND", false),
+		RecoveryActivationFile:    os.Getenv("RECOVERY_ACTIVATION_FILE"),
+		RecoveryActivationPubKey:  os.Getenv("RECOVERY_ACTIVATION_PUBKEY"),
+		AutoMigrate:               getBool("AUTO_MIGRATE", true),
+		RequestTimeout:            getDuration("REQUEST_TIMEOUT", 30*time.Second),
 
 		JWTSecret:     os.Getenv("JWT_SECRET"),
 		JWTIssuer:     getenv("JWT_ISSUER", "paysplit"),
@@ -215,18 +282,25 @@ func Load() (*Config, error) {
 		RefreshPepper: os.Getenv("REFRESH_TOKEN_PEPPER"),
 
 		EmailVerificationRequired: getBool("EMAIL_VERIFICATION_REQUIRED", false),
+		WebAuthnRPID:              os.Getenv("WEBAUTHN_RP_ID"),
+		WebAuthnRPDisplayName:     getenv("WEBAUTHN_RP_NAME", "PaySplit"),
+		WebAuthnRPOrigins:         splitCSV(os.Getenv("WEBAUTHN_RP_ORIGINS")),
+		MFARequiredForPrivileged:  getBool("MFA_REQUIRED_FOR_PRIVILEGED", false),
 		PasswordMinLength:         getInt("PASSWORD_MIN_LENGTH", 10),
 
-		PaymentProvider:       getenv("PAYMENT_PROVIDER", "paystack"),
-		PaystackSecretKey:     os.Getenv("PAYSTACK_SECRET_KEY"),
-		PaystackBaseURL:       getenv("PAYSTACK_BASE_URL", "https://api.paystack.co"),
-		PaystackWebhookSecret: os.Getenv("PAYSTACK_WEBHOOK_SECRET"),
+		PaymentProvider:               getenv("PAYMENT_PROVIDER", "paystack"),
+		PaystackSecretKey:             os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackBaseURL:               getenv("PAYSTACK_BASE_URL", "https://api.paystack.co"),
+		PaystackWebhookSecret:         os.Getenv("PAYSTACK_WEBHOOK_SECRET"),
+		PaystackWebhookSecretPrevious: os.Getenv("PAYSTACK_WEBHOOK_SECRET_PREVIOUS"),
+		PaystackWebhookSigningMode:    os.Getenv("PAYSTACK_WEBHOOK_SIGNING_MODE"), // empty = dual (non-production default)
 		// Optional: when empty, Paystack chooses an available bank for the
 		// dedicated account. Never default to a specific bank.
 		PaystackPreferredBank: os.Getenv("PAYSTACK_PREFERRED_BANK"),
 
 		MonnifyAPIKey:                       os.Getenv("MONNIFY_API_KEY"),
 		MonnifySecretKey:                    os.Getenv("MONNIFY_SECRET_KEY"),
+		MonnifySecretKeyPrevious:            os.Getenv("MONNIFY_SECRET_KEY_PREVIOUS"),
 		MonnifyContractCode:                 os.Getenv("MONNIFY_CONTRACT_CODE"),
 		MonnifyBaseURL:                      getenv("MONNIFY_BASE_URL", "https://sandbox.monnify.com"),
 		MonnifySourceAccount:                os.Getenv("MONNIFY_SOURCE_ACCOUNT_NUMBER"),
@@ -242,10 +316,11 @@ func Load() (*Config, error) {
 		KYCIdentityHMACKeyVersion:    getenv("KYC_IDENTITY_HMAC_KEY_VERSION", "v1"),
 		KYCIdentityHMACPreviousKeys:  os.Getenv("KYC_IDENTITY_HMAC_PREVIOUS_KEYS"),
 
-		KYCProvider:        getenv("KYC_PROVIDER", "bytid"),
-		BytidAPIKey:        os.Getenv("BYTID_API_KEY"),
-		BytidBaseURL:       getenv("BYTID_BASE_URL", "https://api.bytid.com/v1"),
-		BytidWebhookSecret: os.Getenv("BYTID_WEBHOOK_SECRET"),
+		KYCProvider:                getenv("KYC_PROVIDER", "bytid"),
+		BytidAPIKey:                os.Getenv("BYTID_API_KEY"),
+		BytidBaseURL:               getenv("BYTID_BASE_URL", "https://api.bytid.com/v1"),
+		BytidWebhookSecret:         os.Getenv("BYTID_WEBHOOK_SECRET"),
+		BytidWebhookSecretPrevious: os.Getenv("BYTID_WEBHOOK_SECRET_PREVIOUS"),
 
 		EmailProvider: strings.ToLower(strings.TrimSpace(getenv("EMAIL_PROVIDER", "log"))),
 		EmailFrom:     getenv("EMAIL_FROM", "PaySplit <no-reply@paysplit.local>"),
@@ -257,6 +332,12 @@ func Load() (*Config, error) {
 		BrevoAPIKey:   os.Getenv("BREVO_API_KEY"),
 
 		CORSAllowedOrigins: splitCSV(getenv("CORS_ALLOWED_ORIGINS", "http://localhost:3000,http://localhost:8080")),
+		TrustedProxyCIDRs:  splitCSV(os.Getenv("TRUSTED_PROXY_CIDRS")),
+
+		PayloadRetentionEnabled: getBool("PAYLOAD_RETENTION_ENABLED", false),
+
+		DataEncryptionKeys:       os.Getenv("DATA_ENCRYPTION_KEYS"),
+		DataEncryptionCurrentKID: getenv("DATA_ENCRYPTION_CURRENT_KID", "v1"),
 
 		RateLimitRPS:   getFloat("RATE_LIMIT_RPS", 20),
 		RateLimitBurst: getInt("RATE_LIMIT_BURST", 40),
@@ -268,6 +349,8 @@ func Load() (*Config, error) {
 		WorkerDrainTimeout:       getDuration("WORKER_DRAIN_TIMEOUT", 30*time.Second),
 		JobMaxAttempts:           getInt("JOB_MAX_ATTEMPTS", 5),
 		SchedulerInterval:        getDuration("SCHEDULER_INTERVAL", 30*time.Second),
+		IntegrityMonitorMode:     getenv("INTEGRITY_MONITOR_MODE", "observe"),
+		IntegrityMonitorInterval: getDuration("INTEGRITY_MONITOR_INTERVAL", 15*time.Minute),
 		DepositReconcileInterval: getDuration("DEPOSIT_RECONCILE_INTERVAL", 10*time.Minute),
 
 		ProviderRequestTimeout:  getDuration("PROVIDER_REQUEST_TIMEOUT", 20*time.Second),
@@ -331,9 +414,11 @@ func Load() (*Config, error) {
 	}
 
 	c.PaystackEnabled = c.PaystackSecretKey != ""
-	if c.PaystackWebhookSecret == "" {
-		c.PaystackWebhookSecret = c.PaystackSecretKey
-	}
+	// Phase 17: PAYSTACK_WEBHOOK_SECRET is a dedicated whsec_ signing
+	// secret for the new Paystack-Signature scheme. Empty means that
+	// scheme is not configured and only the legacy header (keyed by
+	// the API secret key, per provider protocol) is accepted. It is
+	// never silently defaulted to the API secret.
 	c.MonnifyEnabled = c.MonnifyAPIKey != "" && c.MonnifySecretKey != "" && c.MonnifyContractCode != ""
 	c.BytidEnabled = c.BytidAPIKey != ""
 
@@ -343,8 +428,150 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
+// validHMACMaterial reports whether key material is usable: hex-encoded
+// material must decode to >=32 bytes; non-hex material must be >=32 bytes
+// raw (the fingerprint code accepts both forms, so validation mirrors it).
+func validHMACMaterial(s string) bool {
+	s = strings.TrimSpace(s)
+	if b, err := hex.DecodeString(s); err == nil {
+		return len(b) >= 32
+	}
+	return len([]byte(s)) >= 32
+}
+
+func isPlaceholderSecret(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if strings.HasPrefix(lower, "change-me") || lower == "changeme" || lower == "example" {
+		return true
+	}
+	if len(s) > 0 && strings.Trim(s, s[:1]) == "" {
+		return true // single repeated character
+	}
+	return false
+}
+
+func validatePreviousKeys(problems []string, varName, value string) []string {
+	for _, entry := range strings.Split(value, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		ver, material, ok := strings.Cut(entry, ":")
+		if !ok || strings.TrimSpace(ver) == "" || !validHMACMaterial(material) {
+			return append(problems, varName+" entries must be 'vN:<material>' with >=32 bytes of material (hex or raw)")
+		}
+	}
+	return problems
+}
+
 func (c *Config) validate() error {
 	var problems []string
+	switch c.Env {
+	case "development", "test", "staging", "production":
+	default:
+		problems = append(problems, "APP_ENV must be one of development, test, staging, production")
+	}
+	if c.IsProduction() && c.WebAuthnRPID == "" && len(c.WebAuthnRPOrigins) > 0 {
+		problems = append(problems, "WEBAUTHN_RP_ORIGINS requires WEBAUTHN_RP_ID in production")
+	}
+	if c.WebAuthnRPID != "" && !c.IsProduction() && (c.WebAuthnRPID == "localhost" && len(c.WebAuthnRPOrigins) == 0) {
+		// dev convenience only; production localhost RP is rejected below
+	}
+	if c.IsProduction() && c.WebAuthnRPID == "localhost" {
+		problems = append(problems, "WEBAUTHN_RP_ID=localhost is not allowed in production")
+	}
+	if c.IsProduction() && c.WebAuthnRPID != "" && len(c.WebAuthnRPOrigins) == 0 {
+		problems = append(problems, "WEBAUTHN_RP_ORIGINS is required in production when WEBAUTHN_RP_ID is set")
+	}
+	// Phase 15: production must not silently disable mandatory
+	// privileged MFA. TOTP-only deployments may leave WebAuthn unset,
+	// but privileged MFA enforcement itself is required.
+	if c.IsProduction() && !c.MFARequiredForPrivileged {
+		problems = append(problems, "MFA_REQUIRED_FOR_PRIVILEGED must be true in production (Phase 15 mandatory privileged MFA)")
+	}
+	// Phase 12 field-encryption keyring: required in production, format
+	// and distinctness validated whenever configured. Values are never
+	// echoed in errors.
+	if c.DataEncryptionKeys != "" || c.IsProduction() {
+		if c.DataEncryptionKeys == "" {
+			problems = append(problems, "DATA_ENCRYPTION_KEYS is required in production")
+		} else {
+			seen := map[string]bool{}
+			bad := false
+			for _, entry := range strings.Split(c.DataEncryptionKeys, ",") {
+				entry = strings.TrimSpace(entry)
+				if entry == "" {
+					continue
+				}
+				kid, material, ok := strings.Cut(entry, ":")
+				kid = strings.TrimSpace(kid)
+				if !ok || kid == "" || seen[kid] {
+					bad = true
+					break
+				}
+				seen[kid] = true
+				var decoded []byte
+				var derr error
+				for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawURLEncoding, base64.URLEncoding} {
+					if decoded, derr = enc.DecodeString(strings.TrimSpace(material)); derr == nil {
+						break
+					}
+				}
+				if derr != nil || len(decoded) != 32 {
+					bad = true
+					break
+				}
+				if c.IsProduction() && (string(decoded) == c.JWTSecret || string(decoded) == c.RefreshPepper ||
+					string(decoded) == c.KYCIdentityHMACKey || string(decoded) == c.SalarySenderHMACKey) {
+					problems = append(problems, "DATA_ENCRYPTION_KEYS material must be distinct from JWT, pepper and HMAC secrets")
+					bad = true
+					break
+				}
+			}
+			if bad {
+				problems = append(problems, "DATA_ENCRYPTION_KEYS entries must be 'kid:<base64 key decoding to exactly 32 bytes>' with unique kids")
+			}
+			if c.DataEncryptionCurrentKID != "" && !seen[c.DataEncryptionCurrentKID] {
+				problems = append(problems, "DATA_ENCRYPTION_CURRENT_KID must name a configured DATA_ENCRYPTION_KEYS kid")
+			}
+		}
+	}
+	for _, cidr := range c.TrustedProxyCIDRs {
+		trimmed := strings.TrimSpace(cidr)
+		if _, _, err := net.ParseCIDR(trimmed); err != nil {
+			problems = append(problems, "TRUSTED_PROXY_CIDRS entries must be valid CIDRs")
+			break
+		}
+		// Final acceptance §G: a catch-all trusted-proxy range makes
+		// every client a "trusted proxy", so any client could spoof
+		// X-Forwarded-For. Production requires explicit edge ranges.
+		if c.IsProduction() && (trimmed == "0.0.0.0/0" || trimmed == "::/0") {
+			problems = append(problems, "TRUSTED_PROXY_CIDRS must not contain a catch-all range (0.0.0.0/0 or ::/0) in production")
+			break
+		}
+	}
+	if c.IsProduction() {
+		secrets := map[string]string{
+			"JWT_SECRET":             c.JWTSecret,
+			"REFRESH_TOKEN_PEPPER":   c.RefreshPepper,
+			"KYC_IDENTITY_HMAC_KEY":  c.KYCIdentityHMACKey,
+			"SALARY_SENDER_HMAC_KEY": c.SalarySenderHMACKey,
+		}
+		names := []string{"JWT_SECRET", "REFRESH_TOKEN_PEPPER", "KYC_IDENTITY_HMAC_KEY", "SALARY_SENDER_HMAC_KEY"}
+		for _, name := range names {
+			if v := secrets[name]; v != "" && isPlaceholderSecret(v) {
+				problems = append(problems, name+" must not be a placeholder or repeated-character value in production")
+			}
+		}
+		for i := 0; i < len(names); i++ {
+			for j := i + 1; j < len(names); j++ {
+				a, b := secrets[names[i]], secrets[names[j]]
+				if a != "" && a == b {
+					problems = append(problems, names[i]+" and "+names[j]+" must be distinct secrets in production")
+				}
+			}
+		}
+	}
 	if c.DatabaseURL == "" {
 		problems = append(problems, "DATABASE_URL is required")
 	}
@@ -434,23 +661,14 @@ func (c *Config) validate() error {
 	if c.KYCProvider != "bytid" {
 		problems = append(problems, "KYC_PROVIDER must be 'bytid'")
 	}
-	if c.IsProduction() && len(c.KYCIdentityHMACKey) < 32 {
-		problems = append(problems, "KYC_IDENTITY_HMAC_KEY must be set (>=32 chars; generate locally with openssl rand -hex 32) in production")
+	if c.IsProduction() && !validHMACMaterial(c.KYCIdentityHMACKey) {
+		problems = append(problems, "KYC_IDENTITY_HMAC_KEY must be set (>=32 bytes; generate locally with openssl rand -hex 32) in production")
 	}
-	if c.IsProduction() && len(c.SalarySenderHMACKey) < 32 {
-		problems = append(problems, "SALARY_SENDER_HMAC_KEY must be set (>=32 chars; generate locally with openssl rand -hex 32) in production")
+	if c.IsProduction() && !validHMACMaterial(c.SalarySenderHMACKey) {
+		problems = append(problems, "SALARY_SENDER_HMAC_KEY must be set (>=32 bytes; generate locally with openssl rand -hex 32) in production")
 	}
-	for _, entry := range strings.Split(c.SalarySenderHMACPreviousKeys, ",") {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
-			continue
-		}
-		ver, material, ok := strings.Cut(entry, ":")
-		if !ok || strings.TrimSpace(ver) == "" || len(strings.TrimSpace(material)) < 32 {
-			problems = append(problems, "SALARY_SENDER_HMAC_PREVIOUS_KEYS entries must be 'vN:<material>=32 chars>'")
-			break
-		}
-	}
+	problems = validatePreviousKeys(problems, "SALARY_SENDER_HMAC_PREVIOUS_KEYS", c.SalarySenderHMACPreviousKeys)
+	problems = validatePreviousKeys(problems, "KYC_IDENTITY_HMAC_PREVIOUS_KEYS", c.KYCIdentityHMACPreviousKeys)
 	if c.BytidAPIKey != "" && !strings.HasPrefix(c.BytidAPIKey, "uvk_test_") && !strings.HasPrefix(c.BytidAPIKey, "uvk_live_") {
 		problems = append(problems, "BYTID_API_KEY must be a Bytid API key (uvk_test_… for sandbox or uvk_live_… for live)")
 	}
@@ -467,11 +685,169 @@ func (c *Config) validate() error {
 	if c.RateLimitRPS <= 0 || c.RateLimitBurst <= 0 {
 		problems = append(problems, "RATE_LIMIT_RPS and RATE_LIMIT_BURST must be positive")
 	}
+	if c.DBMaxConns < 1 || c.DBMaxConns > 10000 {
+		problems = append(problems, "DB_MAX_CONNS must be between 1 and 10000")
+	}
+	if c.DBMinConns < 0 || c.DBMinConns > c.DBMaxConns {
+		problems = append(problems, "DB_MIN_CONNS must be between 0 and DB_MAX_CONNS")
+	}
 	if c.WorkerConcurrency <= 0 {
 		problems = append(problems, "WORKER_CONCURRENCY must be positive")
 	}
+	// Phase 20: monitoring directories require explicit positive thresholds
+	// (no production intervals/lag bounds are invented by the software).
+	if c.BackupDir != "" && c.BackupMaxAge <= 0 {
+		problems = append(problems, "BACKUP_MAX_AGE must be positive when BACKUP_DIR is set")
+	}
+	if c.BackupDir != "" && c.BackupSigningPubKey == "" {
+		problems = append(problems, "BACKUP_SIGNING_PUBKEY must be set when BACKUP_DIR is set (manifest freshness is authenticated, never mtime-trusted)")
+	}
+	if c.AuditAnchorDir != "" && c.AuditAnchorMaxLag <= 0 {
+		problems = append(problems, "AUDIT_ANCHOR_MAX_LAG must be positive when AUDIT_ANCHOR_DIR is set")
+	}
+	if c.AuditAnchorEnvID == "" {
+		c.AuditAnchorEnvID = c.Env
+	}
+	if c.IsProduction() && (c.RecoveryActivationFile == "" || c.RecoveryActivationPubKey == "") {
+		problems = append(problems, "RECOVERY_ACTIVATION_FILE and RECOVERY_ACTIVATION_PUBKEY must be set in production (independent recovery activation boundary)")
+	}
+	if c.IntegrityMonitorMode != "observe" && c.IntegrityMonitorMode != "enforce" {
+		problems = append(problems, "INTEGRITY_MONITOR_MODE must be observe or enforce")
+	}
+	if c.IntegrityMonitorInterval <= 0 {
+		problems = append(problems, "INTEGRITY_MONITOR_INTERVAL must be positive")
+	}
+	// Phase 17: provider endpoint + signing-secret validation.
+	// Production provider calls must be HTTPS with a well-formed host
+	// and no embedded credentials; previous signing secrets must not
+	// equal current secrets (rotation hygiene, values never echoed).
+	if c.IsProduction() {
+		for _, ep := range []struct{ name, raw string }{
+			{"PAYSTACK_BASE_URL", c.PaystackBaseURL},
+			{"MONNIFY_BASE_URL", c.MonnifyBaseURL},
+			{"BYTID_BASE_URL", c.BytidBaseURL},
+		} {
+			if ep.raw != "" && !providerHTTPSURL(ep.raw) {
+				problems = append(problems, ep.name+" must be a well-formed https:// URL with a host and no userinfo/fragment in production")
+			}
+		}
+		if c.PaystackWebhookSecret != "" && !strings.HasPrefix(c.PaystackWebhookSecret, "whsec_") {
+			problems = append(problems, "PAYSTACK_WEBHOOK_SECRET must be a whsec_ signing secret in production (legacy header uses PAYSTACK_SECRET_KEY)")
+		}
+		if c.PaystackWebhookSecretPrevious != "" && !strings.HasPrefix(c.PaystackWebhookSecretPrevious, "whsec_") {
+			problems = append(problems, "PAYSTACK_WEBHOOK_SECRET_PREVIOUS must be a whsec_ signing secret in production")
+		}
+	}
+	for _, ep := range []struct{ name, raw string }{
+		{"PAYSTACK_BASE_URL", c.PaystackBaseURL},
+		{"MONNIFY_BASE_URL", c.MonnifyBaseURL},
+		{"BYTID_BASE_URL", c.BytidBaseURL},
+	} {
+		if ep.raw != "" {
+			if u, uerr := url.Parse(ep.raw); uerr != nil || u.User != nil || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+				problems = append(problems, ep.name+" must be a well-formed http(s) URL without userinfo or fragment")
+			}
+		}
+	}
+	if c.PaystackWebhookSecretPrevious != "" && c.PaystackWebhookSecretPrevious == c.PaystackWebhookSecret {
+		problems = append(problems, "PAYSTACK_WEBHOOK_SECRET_PREVIOUS must differ from PAYSTACK_WEBHOOK_SECRET")
+	}
+	if c.MonnifySecretKeyPrevious != "" && c.MonnifySecretKeyPrevious == c.MonnifySecretKey {
+		problems = append(problems, "MONNIFY_SECRET_KEY_PREVIOUS must differ from MONNIFY_SECRET_KEY")
+	}
+	switch c.PaystackWebhookSigningMode {
+	case "legacy", "dual", "modern":
+	case "":
+		if c.IsProduction() {
+			problems = append(problems, "PAYSTACK_WEBHOOK_SIGNING_MODE must be explicitly set in production (legacy, dual, or modern); omitted mode must not silently select a verification policy")
+		}
+	default:
+		problems = append(problems, "PAYSTACK_WEBHOOK_SIGNING_MODE must be one of legacy, dual, modern")
+	}
+	// Production provider endpoints are allowlisted by host: credentials
+	// must never be forwardable to an arbitrary public HTTPS endpoint
+	// through a configuration value.
+	if c.IsProduction() {
+		for _, ep := range []struct {
+			name, raw string
+			hosts     []string
+		}{
+			{"PAYSTACK_BASE_URL", c.PaystackBaseURL, []string{"api.paystack.co"}},
+			{"MONNIFY_BASE_URL", c.MonnifyBaseURL, []string{"api.monnify.com", "sandbox.monnify.com"}},
+			{"BYTID_BASE_URL", c.BytidBaseURL, []string{"api.bytid.com"}},
+		} {
+			if ep.raw == "" {
+				continue
+			}
+			u, uerr := url.Parse(ep.raw)
+			if uerr != nil {
+				continue // already reported by shape checks
+			}
+			ok := false
+			for _, hst := range ep.hosts {
+				if strings.EqualFold(u.Hostname(), hst) {
+					ok = true
+				}
+			}
+			if !ok {
+				problems = append(problems, ep.name+" host is not an approved production provider endpoint")
+			}
+		}
+	}
+	if c.PaystackWebhookSigningMode == "modern" && c.PaystackWebhookSecret == "" {
+		problems = append(problems, "PAYSTACK_WEBHOOK_SECRET is required when PAYSTACK_WEBHOOK_SIGNING_MODE=modern (modern-only verification cannot fall back to the API secret)")
+	}
+	if c.BytidWebhookSecretPrevious != "" && c.BytidWebhookSecretPrevious == c.BytidWebhookSecret {
+		problems = append(problems, "BYTID_WEBHOOK_SECRET_PREVIOUS must differ from BYTID_WEBHOOK_SECRET")
+	}
+	// Phase 19 §21 / final acceptance §A: production database transport
+	// must be *authenticated* TLS. Only sslmode=verify-full validates
+	// both the certificate chain and the expected server identity
+	// (pgx sets ServerName=<host>, InsecureSkipVerify=false).
+	// sslmode=require encrypts but sets InsecureSkipVerify=true (any
+	// certificate is accepted; identity is never verified), verify-ca validates the
+	// chain but not the hostname, and pgx's default (absent/prefer)
+	// silently allows downgrade — none of those are authenticated TLS,
+	// so none are accepted in production. Duplicate sslmode/ssl* keys
+	// are rejected outright: pgx honors the LAST occurrence while
+	// url.Values.Get returns the first, so a duplicated key could make
+	// the validator and the driver disagree (verified empirically).
+	if c.IsProduction() {
+		problems = append(problems, ValidateDatabaseURLTLS(c.DatabaseURL)...)
+	}
 	if len(problems) > 0 {
 		return fmt.Errorf("invalid configuration: %s", strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// ValidateDatabaseURLTLS returns production database-TLS problems for a raw
+// DATABASE_URL (checkpoint condition A): only a single
+// sslmode=verify-full (chain + server-identity verification) is accepted.
+// Exported so operator CLIs that read DATABASE_URL directly (e.g.
+// cmd/rbac-bootstrap with migrator credentials) enforce exactly the same
+// gate as config.Load instead of bypassing it.
+func ValidateDatabaseURLTLS(raw string) []string {
+	u, uerr := url.Parse(raw)
+	if uerr != nil {
+		return []string{"DATABASE_URL is not a valid URL"}
+	}
+	// Keyword-form DSNs ("host=x sslmode=...") have no URL query and fail
+	// the sslmode check below — fail closed rather than guess a dialect.
+	counts := map[string]int{}
+	for pair := range strings.SplitSeq(u.RawQuery, "&") {
+		k, _, _ := strings.Cut(pair, "=")
+		if k != "" {
+			counts[k]++
+		}
+	}
+	for _, k := range []string{"sslmode", "sslrootcert", "sslcert", "sslkey", "sslsni"} {
+		if counts[k] > 1 {
+			return []string{"DATABASE_URL must not repeat sslmode/ssl* parameters in production"}
+		}
+	}
+	if u.Query().Get("sslmode") != "verify-full" {
+		return []string{"DATABASE_URL must set sslmode=verify-full in production (authenticated TLS: certificate chain + server identity)"}
 	}
 	return nil
 }
@@ -521,6 +897,20 @@ func getInt(key string, fallback int) int {
 	n, err := strconv.Atoi(v)
 	if err != nil {
 		return fallback
+	}
+	return n
+}
+
+// dbConnsValue bounds a pool-size env value BEFORE int32 conversion:
+// negative inputs map to -1 and oversized inputs to maxAbs+1, both of
+// which validate() rejects — so no input can wrap into acceptance.
+func dbConnsValue(key string, fallback, maxAbs int) int {
+	n := getInt(key, fallback)
+	if n < 0 {
+		return -1
+	}
+	if n > maxAbs {
+		return maxAbs + 1
 	}
 	return n
 }
@@ -582,4 +972,14 @@ func splitCSV(v string) []string {
 		}
 	}
 	return out
+}
+
+// providerHTTPSURL reports whether raw is a well-formed https URL
+// with a host and no userinfo/fragment (Phase 17 endpoint policy).
+func providerHTTPSURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return false
+	}
+	return true
 }

@@ -8,7 +8,7 @@ import (
 )
 
 func TestLoadDefaultsAndValidation(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("APP_ENV", "development")
 	t.Setenv("EMAIL_PROVIDER", "log")
@@ -35,15 +35,18 @@ func TestLoadRejectsMissingSecrets(t *testing.T) {
 // Phase 10D.1: production requires strong, explicitly generated HMAC key
 // material; weak/short keys and malformed rotation entries are rejected.
 func TestProductionRequiresStrongHMACKeys(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("APP_ENV", "production")
+	t.Setenv("RECOVERY_ACTIVATION_FILE", "/nonexistent/activation.json")
+	t.Setenv("RECOVERY_ACTIVATION_PUBKEY", "/nonexistent/activation-pub.pem")
+	t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
 	t.Setenv("EMAIL_PROVIDER", "log")
 	t.Setenv("SALARY_SENDER_HMAC_KEY", "short")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "SALARY_SENDER_HMAC_KEY") {
 		t.Fatalf("short salary HMAC key: err=%v, want SALARY_SENDER_HMAC_KEY validation", err)
 	}
-	t.Setenv("SALARY_SENDER_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("SALARY_SENDER_HMAC_KEY", "salary-sender-key-material-for-tests-02")
 	if _, err := Load(); err != nil && strings.Contains(err.Error(), "SALARY_SENDER_HMAC_KEY") {
 		t.Fatalf("32-char salary HMAC key rejected: %v", err)
 	}
@@ -54,9 +57,12 @@ func TestProductionRequiresStrongHMACKeys(t *testing.T) {
 }
 
 func TestProductionRejectsLogEmail(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("APP_ENV", "production")
+	t.Setenv("RECOVERY_ACTIVATION_FILE", "/nonexistent/activation.json")
+	t.Setenv("RECOVERY_ACTIVATION_PUBKEY", "/nonexistent/activation-pub.pem")
+	t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
 	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p", 16))
 	t.Setenv("EMAIL_PROVIDER", "log")
 	if _, err := Load(); err == nil {
@@ -65,19 +71,24 @@ func TestProductionRejectsLogEmail(t *testing.T) {
 }
 
 func TestProductionBrevoEmailValidation(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
-	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
+	t.Setenv("JWT_SECRET", "jwt-secret-material-for-production-tests")
 	t.Setenv("APP_ENV", "production")
+	t.Setenv("RECOVERY_ACTIVATION_FILE", "/nonexistent/activation.json")
+	t.Setenv("RECOVERY_ACTIVATION_PUBKEY", "/nonexistent/activation-pub.pem")
+	t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
 	t.Setenv("BASE_URL", "https://example.com")
-	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p", 16))
-	t.Setenv("KYC_IDENTITY_HMAC_KEY", strings.Repeat("k", 32))
-	t.Setenv("SALARY_SENDER_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("REFRESH_TOKEN_PEPPER", "pepper-material-for-prod-tests")
+	t.Setenv("KYC_IDENTITY_HMAC_KEY", "kyc-identity-key-material-for-tests-01")
+	t.Setenv("SALARY_SENDER_HMAC_KEY", "salary-sender-key-material-for-tests-02")
 	t.Setenv("EMAIL_PROVIDER", "brevo")
 	t.Setenv("BREVO_API_KEY", "")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BREVO_API_KEY") {
 		t.Fatalf("missing Brevo key: err=%v, want BREVO_API_KEY validation", err)
 	}
 	t.Setenv("BREVO_API_KEY", "xkeysib-test")
+	t.Setenv("DATA_ENCRYPTION_KEYS", "v1:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	t.Setenv("MFA_REQUIRED_FOR_PRIVILEGED", "true")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("valid Brevo production config rejected: %v", err)
@@ -98,13 +109,16 @@ func TestProductionBrevoEmailValidation(t *testing.T) {
 // opt-in. Live credentials/endpoints stay rejected, and the unsigned
 // webhook ban and all other production controls are unaffected.
 func TestSandboxAssessmentProductionValidation(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
-	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
+	t.Setenv("JWT_SECRET", "jwt-secret-material-for-production-tests")
 	t.Setenv("APP_ENV", "production")
+	t.Setenv("RECOVERY_ACTIVATION_FILE", "/nonexistent/activation.json")
+	t.Setenv("RECOVERY_ACTIVATION_PUBKEY", "/nonexistent/activation-pub.pem")
+	t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
 	t.Setenv("BASE_URL", "https://example.com")
-	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p", 16))
-	t.Setenv("KYC_IDENTITY_HMAC_KEY", strings.Repeat("k", 32))
-	t.Setenv("SALARY_SENDER_HMAC_KEY", strings.Repeat("k", 32))
+	t.Setenv("REFRESH_TOKEN_PEPPER", "pepper-material-for-prod-tests")
+	t.Setenv("KYC_IDENTITY_HMAC_KEY", "kyc-identity-key-material-for-tests-01")
+	t.Setenv("SALARY_SENDER_HMAC_KEY", "salary-sender-key-material-for-tests-02")
 	t.Setenv("EMAIL_PROVIDER", "brevo")
 	t.Setenv("BREVO_API_KEY", "xkeysib-test")
 	t.Setenv("PAYSTACK_SECRET_KEY", "sk_test_example")
@@ -114,6 +128,8 @@ func TestSandboxAssessmentProductionValidation(t *testing.T) {
 	t.Setenv("MONNIFY_CONTRACT_CODE", "test-contract")
 	t.Setenv("MONNIFY_BASE_URL", "https://sandbox.monnify.com")
 	t.Setenv("MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS", "false")
+	t.Setenv("DATA_ENCRYPTION_KEYS", "v1:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	t.Setenv("MFA_REQUIRED_FOR_PRIVILEGED", "true")
 
 	// Without the explicit opt-in, sandbox Monnify in production fails.
 	t.Setenv("SANDBOX_ASSESSMENT", "false")
@@ -137,6 +153,8 @@ func TestSandboxAssessmentProductionValidation(t *testing.T) {
 		t.Fatalf("unsigned webhooks in assessment: err=%v", err)
 	}
 	t.Setenv("MONNIFY_ALLOW_UNSIGNED_SANDBOX_WEBHOOKS", "false")
+	t.Setenv("DATA_ENCRYPTION_KEYS", "v1:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+	t.Setenv("MFA_REQUIRED_FOR_PRIVILEGED", "true")
 
 	// Live Monnify endpoint is rejected in assessment mode.
 	t.Setenv("MONNIFY_BASE_URL", "https://api.monnify.com")
@@ -157,8 +175,88 @@ func TestSandboxAssessmentProductionValidation(t *testing.T) {
 	}
 }
 
+// Phase 11 config hardening: APP_ENV enum, placeholder/repeated/equal
+// production secrets, HMAC material format for current + previous keys,
+// trusted-proxy CIDR validation.
+func TestPhase11ConfigHardening(t *testing.T) {
+	setup := func() {
+		t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
+		t.Setenv("JWT_SECRET", strings.Repeat("j-secret-material-", 3))
+		t.Setenv("APP_ENV", "production")
+		t.Setenv("RECOVERY_ACTIVATION_FILE", "/nonexistent/activation.json")
+		t.Setenv("RECOVERY_ACTIVATION_PUBKEY", "/nonexistent/activation-pub.pem")
+		t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
+		t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
+		t.Setenv("BASE_URL", "https://example.com")
+		t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p-secret-material-", 3))
+		t.Setenv("KYC_IDENTITY_HMAC_KEY", "kyc-identity-key-material-for-tests-01")
+		t.Setenv("SALARY_SENDER_HMAC_KEY", "salary-sender-key-material-for-tests-02")
+		t.Setenv("KYC_IDENTITY_HMAC_PREVIOUS_KEYS", "")
+		t.Setenv("SALARY_SENDER_HMAC_PREVIOUS_KEYS", "")
+		t.Setenv("EMAIL_PROVIDER", "brevo")
+		t.Setenv("BREVO_API_KEY", "xkeysib-test")
+		t.Setenv("TRUSTED_PROXY_CIDRS", "")
+		t.Setenv("DATA_ENCRYPTION_KEYS", "v1:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+		t.Setenv("MFA_REQUIRED_FOR_PRIVILEGED", "true")
+	}
+	setup()
+	if _, err := Load(); err != nil {
+		t.Fatalf("valid production config rejected: %v", err)
+	}
+	// Invalid environment names fail fast (typo must not disable prod checks).
+	t.Setenv("APP_ENV", "prodution")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "APP_ENV must be one of") {
+		t.Fatalf("invalid APP_ENV: err=%v", err)
+	}
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("RECOVERY_ACTIVATION_FILE", "/nonexistent/activation.json")
+	t.Setenv("RECOVERY_ACTIVATION_PUBKEY", "/nonexistent/activation-pub.pem")
+	t.Setenv("PAYSTACK_WEBHOOK_SIGNING_MODE", "dual")
+	// Placeholder secret from .env.example rejected in production.
+	t.Setenv("JWT_SECRET", "change-me-to-at-least-32-random-characters")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "JWT_SECRET") {
+		t.Fatalf("placeholder JWT secret: err=%v", err)
+	}
+	// Repeated-character secret rejected.
+	t.Setenv("JWT_SECRET", strings.Repeat("x", 40))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "JWT_SECRET") {
+		t.Fatalf("repeated-char JWT secret: err=%v", err)
+	}
+	// Cross-purpose secret reuse rejected.
+	t.Setenv("JWT_SECRET", strings.Repeat("j-secret-material-", 3))
+	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("j-secret-material-", 3))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "distinct") {
+		t.Fatalf("equal secrets across purposes: err=%v", err)
+	}
+	t.Setenv("REFRESH_TOKEN_PEPPER", strings.Repeat("p-secret-material-", 3))
+	// Short hex HMAC material rejected (32 hex chars = 16 bytes < 32).
+	t.Setenv("KYC_IDENTITY_HMAC_KEY", strings.Repeat("ab", 16))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "KYC_IDENTITY_HMAC_KEY") {
+		t.Fatalf("short hex HMAC key: err=%v", err)
+	}
+	t.Setenv("KYC_IDENTITY_HMAC_KEY", "kyc-identity-key-material-for-tests-01")
+	// Malformed previous KYC keys rejected (previously silently dropped).
+	t.Setenv("KYC_IDENTITY_HMAC_PREVIOUS_KEYS", "v0:too-short")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "KYC_IDENTITY_HMAC_PREVIOUS_KEYS") {
+		t.Fatalf("short previous KYC key: err=%v", err)
+	}
+	t.Setenv("KYC_IDENTITY_HMAC_PREVIOUS_KEYS", "v0:"+strings.Repeat("z", 40))
+	if _, err := Load(); err != nil {
+		t.Fatalf("valid previous KYC keys rejected: %v", err)
+	}
+	// Invalid trusted-proxy CIDR rejected; valid CIDR accepted.
+	t.Setenv("TRUSTED_PROXY_CIDRS", "not-a-cidr")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXY_CIDRS") {
+		t.Fatalf("invalid proxy CIDR: err=%v", err)
+	}
+	t.Setenv("TRUSTED_PROXY_CIDRS", "10.0.0.0/8")
+	if _, err := Load(); err != nil {
+		t.Fatalf("valid proxy CIDR rejected: %v", err)
+	}
+}
+
 func TestPaystackPreferredBankIsOptional(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("EMAIL_PROVIDER", "log")
 	t.Setenv("PAYSTACK_PREFERRED_BANK", "")
@@ -181,7 +279,7 @@ func TestPaystackPreferredBankIsOptional(t *testing.T) {
 }
 
 func TestInvalidTierDefaultsAreZeroSafe(t *testing.T) {
-	t.Setenv("DATABASE_URL", "postgres://localhost/test")
+	t.Setenv("DATABASE_URL", "postgres://localhost/test?sslmode=verify-full")
 	t.Setenv("JWT_SECRET", strings.Repeat("s", 32))
 	t.Setenv("EMAIL_PROVIDER", "log")
 	t.Setenv("KYC_TIER1_PAYOUT_PER_TXN_KOBO", "not-a-number")

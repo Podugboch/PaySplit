@@ -51,6 +51,13 @@ func TestProcessCrashRecovery(t *testing.T) {
 	defer stopPG()
 	defer pool.Close()
 	pgPool := pool.Pool
+	// Phase 20 fixture: a freshly migrated DB starts quarantined (00031
+	// genesis). Clear it via the owner/migrator path so the subprocess
+	// worker exercises normal financial execution (quarantine behaviour
+	// itself is covered by the Phase 20 tests).
+	if _, err := pgPool.Exec(ctx, `SELECT recovery_clear(0, 'crash-test-fixture', gen_random_uuid(), gen_random_uuid())`); err != nil {
+		t.Fatalf("clear genesis quarantine (fixture): %v", err)
+	}
 
 	binDir := t.TempDir()
 	workDir := t.TempDir() // no .env here: subprocesses must not load the developer's real .env

@@ -26,7 +26,21 @@ services:
       - key: APP_NAME
         value: PaySplit
       # Supabase SESSION-pooler connection string (port 5432), see runbook.
+      # Phase 19 / final acceptance §A: production config REJECTS any
+      # DATABASE_URL that is not authenticated TLS — the value must carry
+      # ?sslmode=verify-full (certificate chain + server-identity check;
+      # add &sslrootcert=<path> when the pooler CA is not a system root).
+      # sslmode=require/verify-ca/absent/prefer all fail closed at boot
+      # by design: require does not verify the server identity.
       - key: DATABASE_URL
+        sync: false
+      # Phase 20 final acceptance §A: production boot REQUIRES the signed
+      # recovery activation boundary (file + Ed25519 public key paths on the
+      # deployment host, written only by cmd/recovery-clear under operator
+      # custody). Without them the app refuses to start in production.
+      - key: RECOVERY_ACTIVATION_FILE
+        sync: false
+      - key: RECOVERY_ACTIVATION_PUBKEY
         sync: false
       - key: BASE_URL
         sync: false

@@ -3,23 +3,34 @@ package app
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/approvals"
 	"github.com/Podugboch/PaySplit/internal/audit"
 	"github.com/Podugboch/PaySplit/internal/auth"
 	"github.com/Podugboch/PaySplit/internal/beneficiary"
 	"github.com/Podugboch/PaySplit/internal/config"
 	"github.com/Podugboch/PaySplit/internal/database"
+	"github.com/Podugboch/PaySplit/internal/dataprotection"
 	"github.com/Podugboch/PaySplit/internal/httpx"
+	"github.com/Podugboch/PaySplit/internal/integritymonitor"
 	"github.com/Podugboch/PaySplit/internal/kyc"
 	"github.com/Podugboch/PaySplit/internal/ledger"
+	"github.com/Podugboch/PaySplit/internal/mfa"
 	"github.com/Podugboch/PaySplit/internal/middleware"
 	"github.com/Podugboch/PaySplit/internal/notification"
 	"github.com/Podugboch/PaySplit/internal/opsalerts"
@@ -29,7 +40,10 @@ import (
 	"github.com/Podugboch/PaySplit/internal/payment/paystack"
 	"github.com/Podugboch/PaySplit/internal/payment/routing"
 	"github.com/Podugboch/PaySplit/internal/payout"
+	"github.com/Podugboch/PaySplit/internal/rbac"
+	"github.com/Podugboch/PaySplit/internal/recovery"
 	"github.com/Podugboch/PaySplit/internal/resilience"
+	"github.com/Podugboch/PaySplit/internal/risk"
 	"github.com/Podugboch/PaySplit/internal/salaryid"
 	"github.com/Podugboch/PaySplit/internal/scheduler"
 	"github.com/Podugboch/PaySplit/internal/split"
@@ -43,29 +57,158 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// providerHTTPClient builds the outbound provider HTTP client
+// (Phase 17): system TLS roots only (never InsecureSkipVerify),
+// bounded timeouts at every stage, and NO redirect following —
+// provider API calls must never be redirected (with credentials)
+// to another origin. A 3xx response surfaces to callers as an
+// ordinary error response. In production the dialer additionally
+// resolves the hostname and refuses any non-public destination
+// (loopback/private/link-local/metadata, IPv4-mapped IPv6 included)
+// before connecting; the validated IP is dialed directly with TLS
+// ServerName preserved. DNS-rebinding TOCTOU between validation and
+// dial is closed by dialing the validated IP itself; residual
+// network-level risks (compromised resolver returning public IPs
+// for attacker infrastructure) remain operator-custody risks.
+func providerHTTPClient(timeout time.Duration, production bool) *http.Client {
+	tr := &http.Transport{
+		Proxy:                 nil, // direct only: env proxies must not see provider credentials
+		DialContext:           safeDialContext(production, false),
+		DialTLSContext:        safeDialContext(production, true),
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
+		IdleConnTimeout:       30 * time.Second,
+		MaxIdleConnsPerHost:   4,
+	}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+var providerDialer = &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+
+// safeDialContext returns a dial function enforcing the production
+// destination policy. Non-production (local fakes) dials normally.
+func safeDialContext(production, tlsDial bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if !production {
+			if tlsDial {
+				return tls.DialWithDialer(providerDialer, network, addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+			}
+			return providerDialer.DialContext(ctx, network, addr)
+		}
+		ip, err := resolvePublicIP(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		ipPort := net.JoinHostPort(ip.String(), port)
+		if tlsDial {
+			return tls.DialWithDialer(providerDialer, network, ipPort, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		}
+		return providerDialer.DialContext(ctx, network, ipPort)
+	}
+}
+
+func resolvePublicIP(ctx context.Context, host string) (netip.Addr, error) {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if isNonPublicIP(ip) {
+			return netip.Addr{}, fmt.Errorf("provider endpoint %s resolves to a non-public address", host)
+		}
+		return ip, nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if len(ips) == 0 {
+		return netip.Addr{}, fmt.Errorf("provider endpoint %s did not resolve", host)
+	}
+	for _, ipa := range ips {
+		ip, ok := netip.AddrFromSlice(ipa.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if isNonPublicIP(ip) {
+			return netip.Addr{}, fmt.Errorf("provider endpoint %s resolves to a non-public address", host)
+		}
+		return ip, nil
+	}
+	return netip.Addr{}, fmt.Errorf("provider endpoint %s did not resolve to an IP", host)
+}
+
+func isNonPublicIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+// mfaSessionIssuer adapts auth.Service to mfa.SessionIssuer.
+type mfaSessionIssuer struct{ svc *auth.Service }
+
+func (a mfaSessionIssuer) IssueMFASession(ctx context.Context, userID uuid.UUID, authTime time.Time, method string, factorID *uuid.UUID, userAgent, ip, deviceRaw string) (mfa.MFASession, error) {
+	pair, err := a.svc.IssueSessionForMFAWithMeta(ctx, userID, authTime, method, factorID, userAgent, ip, deviceRaw)
+	if err != nil {
+		return mfa.MFASession{}, err
+	}
+	return mfa.MFASession{AccessToken: pair.AccessToken, RefreshToken: pair.RefreshToken, ExpiresAt: pair.ExpiresAt, DeviceRaw: pair.DeviceRaw}, nil
+}
+
 // App holds every wired service and the HTTP router.
 type App struct {
-	Config          *config.Config
-	Log             *slog.Logger
-	DB              *database.DB
-	Router          http.Handler
-	Queue           *worker.Queue
-	Payout          *payout.Service
-	Scheduler       *scheduler.Service
-	SchedulerRepo   *scheduler.Repository
-	Notifications   *notification.Service
-	Webhooks        *webhook.Service
-	MonnifyWebhooks *webhook.MonnifyService
-	Wallets         *wallet.Service
-	RateLimiter     *middleware.DBRateLimiter
-	Gateway         *gateway.Registry
-	Breakers        *resilience.Breakers
-	ProviderHealth  *resilience.HealthMonitor
-	Metrics         *resilience.Metrics
-	RoutingEngine   *routing.Engine
-	RoutingRepo     *routing.Repository
-	OpsAlerts       *opsalerts.Store
-	SalaryID        *salaryid.Service
+	Config           *config.Config
+	Log              *slog.Logger
+	DB               *database.DB
+	Router           http.Handler
+	Queue            *worker.Queue
+	Payout           *payout.Service
+	Scheduler        *scheduler.Service
+	SchedulerRepo    *scheduler.Repository
+	IntegrityMonitor *integritymonitor.Service
+	Notifications    *notification.Service
+	Webhooks         *webhook.Service
+	MonnifyWebhooks  *webhook.MonnifyService
+	Wallets          *wallet.Service
+	RateLimiter      *middleware.DBRateLimiter
+	Gateway          *gateway.Registry
+	Breakers         *resilience.Breakers
+	ProviderHealth   *resilience.HealthMonitor
+	Metrics          *resilience.Metrics
+	RoutingEngine    *routing.Engine
+	RoutingRepo      *routing.Repository
+	OpsAlerts        *opsalerts.Store
+	SalaryID         *salaryid.Service
+	KYC              *kyc.Service
+	Risk             *risk.Service
+	RecoveryGate     *recovery.Gate
+}
+
+// loadEd25519PubKey loads a PEM SubjectPublicKeyInfo Ed25519 public key.
+func loadEd25519PubKey(path string) (ed25519.PublicKey, error) {
+	b, err := os.ReadFile(path) // #nosec G304 -- operator-configured deployment path (config), not user input
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(b)
+	if block == nil {
+		return nil, fmt.Errorf("no PEM block in activation pubkey file")
+	}
+	k, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := k.(ed25519.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("activation pubkey is not Ed25519")
+	}
+	return pub, nil
 }
 
 // New opens the database, migrates it, wires services and builds the router.
@@ -86,16 +229,30 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		return nil, fmt.Errorf("seed ledger accounts: %w", err)
 	}
 
+	// Phase 12 field-encryption cipher (nil when unconfigured: legacy
+	// plaintext paths remain for dev wiring; production config requires keys).
+	var fieldCipher *dataprotection.Cipher
+	if cfg.DataEncryptionKeys != "" {
+		c, err := dataprotection.ParseKeys(cfg.DataEncryptionKeys, cfg.DataEncryptionCurrentKID)
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		fieldCipher = c
+	}
+
+	webhook.RetentionEnabled = cfg.PayloadRetentionEnabled
+
 	// Repositories.
 	userRepo := user.NewRepository()
 	authRepo := auth.NewRepository()
-	kycRepo := kyc.NewRepository()
+	kycRepo := kyc.NewRepositoryWithCipher(fieldCipher)
 	walletRepo := wallet.NewRepository()
 	beneficiaryRepo := beneficiary.NewRepository()
 	splitRuleRepo := split.NewRuleRepository()
 	splitExecRepo := split.NewExecutionRepository()
 	payoutRepo := payout.NewRepository()
-	webhookRepo := webhook.NewRepository()
+	webhookRepo := webhook.NewRepositoryWithCipher(fieldCipher)
 	schedulerRepo := scheduler.NewRepository()
 	notificationRepo := notification.NewRepository()
 
@@ -104,8 +261,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	// adapter is wrapped with per-operation circuit breakers, retries for
 	// read-only calls, health tracking and metrics.
 	paystackClient := paystack.NewClient(cfg.PaystackBaseURL, cfg.PaystackSecretKey,
-		&http.Client{Timeout: cfg.ProviderRequestTimeout})
+		providerHTTPClient(cfg.ProviderRequestTimeout, cfg.IsProduction()))
 	paystackAdapter := paystack.NewAdapter(paystackClient)
+	paystackAdapter.SetWebhookSecrets(cfg.PaystackWebhookSecret, cfg.PaystackWebhookSecretPrevious)
+	paystackAdapter.SetSigningMode(cfg.PaystackWebhookSigningMode)
 	metrics := resilience.NewMetrics()
 	// Phase 7: circuit-breaker state shared across instances via PostgreSQL.
 	breakerStore := resilience.NewPGStore(db.Pool)
@@ -140,9 +299,9 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	var monnifyTransactions gateway.TransactionService
 	if cfg.MonnifyEnabled {
 		monnifyClient = monnify.NewClient(monnify.Config{
-			BaseURL: cfg.MonnifyBaseURL, APIKey: cfg.MonnifyAPIKey, SecretKey: cfg.MonnifySecretKey,
+			BaseURL: cfg.MonnifyBaseURL, APIKey: cfg.MonnifyAPIKey, SecretKey: cfg.MonnifySecretKey, SecretKeyPrevious: cfg.MonnifySecretKeyPrevious,
 			ContractCode: cfg.MonnifyContractCode, SourceAccountNumber: cfg.MonnifySourceAccount,
-			HTTPClient:                   &http.Client{Timeout: cfg.ProviderRequestTimeout},
+			HTTPClient:                   providerHTTPClient(cfg.ProviderRequestTimeout, cfg.IsProduction()),
 			AllowUnsignedSandboxWebhooks: cfg.MonnifyAllowUnsignedSandboxWebhooks,
 			Production:                   cfg.IsProduction(),
 			MFAEnabled:                   cfg.MonnifyMFAEnabled,
@@ -202,7 +361,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		db.Close()
 		return nil, err
 	}
-	bytidClient := kyc.NewBytidClient(cfg.BytidBaseURL, cfg.BytidAPIKey, nil)
+	bytidClient := kyc.NewBytidClient(cfg.BytidBaseURL, cfg.BytidAPIKey, providerHTTPClient(cfg.ProviderRequestTimeout, cfg.IsProduction()))
 
 	// Core services.
 	ledgerSvc := ledger.NewService()
@@ -214,12 +373,13 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 
 	sender := buildSender(cfg, log)
 	notificationSvc := notification.NewService(db, notificationRepo, sender, log, notification.Config{
-		AppName: cfg.AppName, AppURL: cfg.BaseURL, From: cfg.EmailFrom,
+		AppName: cfg.AppName, AppURL: cfg.BaseURL, From: cfg.EmailFrom, TokenPepper: cfg.RefreshPepper,
 	})
 
 	authSvc := auth.NewService(db, userRepo, authRepo, hasher, tokenManager, notificationSvc, walletSvc, log,
 		auth.ServiceConfig{PasswordMinLength: cfg.PasswordMinLength,
 			EmailVerificationRequired: cfg.EmailVerificationRequired,
+			MFARequiredForPrivileged:  cfg.MFARequiredForPrivileged,
 			AppName:                   cfg.AppName, BaseURL: cfg.BaseURL})
 
 	kycLimits := kyc.Limits{}
@@ -231,8 +391,13 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		}
 	}
 	kycSvc := kyc.NewService(db, kycRepo, userRepo, bytidClient, notificationSvc, log, kycLimits, cfg.BytidWebhookSecret, kyc.ParseIdentityKeys(cfg.KYCIdentityHMACKeyVersion, cfg.KYCIdentityHMACKey, cfg.KYCIdentityHMACPreviousKeys))
+	kycSvc.SetPreviousWebhookSecret(cfg.BytidWebhookSecretPrevious)
+
+	riskSvc := risk.NewService(db, cfg.RefreshPepper)
+	authSvc.SetDeviceEnroller(riskSvc)
 
 	beneficiarySvc := beneficiary.NewService(db, beneficiaryRepo, banks, beneficiaries)
+	beneficiarySvc.WithRisk(riskSvc)
 
 	ruleSvc := split.NewRuleService(db, splitRuleRepo, beneficiaryRepo)
 	execSvc := split.NewExecutionService(db, splitRuleRepo, splitExecRepo, walletSvc)
@@ -302,11 +467,37 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		Limits: kycLimits, Log: log,
 		Providers: transferProviders, DepositProviders: depositProviders, Router: routingEngine, RoutingRepo: routingRepo,
 		RouteDescriptors: describe, DefaultProvider: primaryProvider,
-		SalaryID: salaryID, AutoDistributionSuspended: cfg.AutoDistributionSuspended,
+		SalaryID: salaryID, AutoDistributionSuspended: cfg.AutoDistributionSuspended, Risk: riskSvc,
 	})
 
 	webhookSvc := webhook.NewService(db, webhookRepo, payoutSvc, userRepo, queue, webhookVerifier, transactions, cfg.JobMaxAttempts, log)
+	// Phase 18 §3.2: production must never use the no-verifier
+	// signed-webhook-only deposit fallback. The registry above already
+	// fails startup without a transaction capability for the
+	// configured provider; this guard makes the requirement explicit
+	// at the wiring boundary and the services defer credit if a nil
+	// verifier is ever constructed in production.
+	if cfg.IsProduction() && transactions == nil {
+		db.Close()
+		return nil, fmt.Errorf("production requires a transaction verification service")
+	}
+	webhookSvc.SetRequireTransactionVerifier(cfg.IsProduction())
+	// Phase 20 recovery quarantine gate: financial execution origins check
+	// the durable recovery state (fail-closed). Wired into payout service,
+	// scheduler, and (in NewRunner) the worker financial-job deferral.
+	recGate := recovery.NewGate(db)
+	if cfg.RecoveryActivationFile != "" {
+		pub, perr := loadEd25519PubKey(cfg.RecoveryActivationPubKey)
+		if perr != nil {
+			db.Close()
+			return nil, fmt.Errorf("load recovery activation public key: %w", perr)
+		}
+		recGate.WithActivation(cfg.RecoveryActivationFile, pub, cfg.AuditAnchorEnvID)
+	}
+	payoutSvc.SetRecoveryGate(recGate)
 	schedulerSvc := scheduler.NewService(db, schedulerRepo, queue, log)
+	schedulerSvc.SetRecoveryGate(recGate)
+	integrityMonitorSvc := integritymonitor.NewService(db, salaryID, cfg.IntegrityMonitorMode, log)
 	paymentSvc := payment.NewService(db, virtualAccounts, cfg.PaystackPreferredBank, log)
 	// Identity binding (KYC remediation): collection provisioning with a
 	// BVN/NIN is accepted only when the supplied identity's fingerprint is
@@ -345,6 +536,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	if monnifyAdapter != nil {
 		monnifyWebhookSvc = webhook.NewMonnifyService(db, webhookRepo, queue, monnifyWebhooks, monnifyNormalizer,
 			payoutSvc, monnifyTransactions, cfg.JobMaxAttempts, log)
+		monnifyWebhookSvc.SetRequireTransactionVerifier(cfg.IsProduction())
 	}
 	monnifyWebhookHandler := webhook.NewMonnifyHandler(monnifyWebhookSvc)
 	workerAdmin := worker.NewAdminHandler(db, queue)
@@ -355,8 +547,54 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	payoutAdmin := payout.NewAdminHandler(db, payoutRepo)
 	paymentHandler := payment.NewHandler(paymentSvc, userRepo, idem)
 	salaryIDHandler := salaryid.NewHandler(salaryID, db, queue, notificationSvc)
+	mfaSvc := mfa.NewService(db, fieldCipher, cfg.RefreshPepper)
+	mfaSvc.SetPasswordVerifier(authSvc.VerifyPassword)
+	mfaSvc.SetNotifier(notificationSvc)
+	mfaSvc.SetRequirePrivileged(cfg.MFARequiredForPrivileged)
+	{
+		rbacRepo := rbac.NewRepository()
+		// Privileged = explicit security_admin/finance_ops assignment
+		// (not legacy-fallback permissions; see rbac.HasPrivilegedRole).
+		mfaSvc.SetPrivilegedChecker(func(ctx context.Context, userID uuid.UUID) (bool, error) {
+			return rbacRepo.HasPrivilegedRole(ctx, db.Pool, userID)
+		})
+	}
+	authSvc.SetMFAGate(mfaSvc)
+	mfaHandler := mfa.NewHandler(mfaSvc)
+	mfaHandler.SetIssuer(mfaSessionIssuer{svc: authSvc})
+	if len(cfg.WebAuthnRPOrigins) > 0 {
+		if waSvc, werr := mfa.NewWebAuthnService(mfaSvc, cfg.WebAuthnRPID, cfg.WebAuthnRPDisplayName, cfg.WebAuthnRPOrigins); werr == nil {
+			mfaHandler.SetWebAuthn(waSvc)
+		} else {
+			log.Warn("webauthn unavailable", "error", werr)
+		}
+	}
+	approvalSvc := approvals.NewService(db)
+	approvalSvc.SetNotifier(notificationSvc)
+	approvalSvc.SetStepUp(mfaSvc)
+	approvalSvc.SetStepUpRequiredDefault(cfg.MFARequiredForPrivileged)
+	// Phase 15 acceptance: every other approvals consumer must enforce
+	// the same execution-bound evidence under the same master switch.
+	payoutSvc.SetStepUpVerifier(mfaSvc, cfg.MFARequiredForPrivileged)
+	routingAdmin.SetStepUpVerifier(mfaSvc, cfg.MFARequiredForPrivileged)
+	routingAdmin.SetRisk(riskSvc)
+	workerAdmin.SetStepUpVerifier(mfaSvc, cfg.MFARequiredForPrivileged)
+	payoutAdmin.SetStepUpVerifier(mfaSvc, cfg.MFARequiredForPrivileged)
+	salaryIDHandler.SetStepUpVerifier(mfaSvc, cfg.MFARequiredForPrivileged)
+	webhookHandler.SetStepUpVerifier(mfaSvc, cfg.MFARequiredForPrivileged)
+	approvalHandler := approvals.NewHandler(approvalSvc)
+	riskHandler := risk.NewHandler(riskSvc, db)
 
-	rateLimiter := middleware.NewDBRateLimiter(db.Pool, cfg.RateLimitRPS, cfg.RateLimitBurst)
+	trustedProxies, err := middleware.ParseTrustedProxies(cfg.TrustedProxyCIDRs)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	rateLimiter := middleware.NewDBRateLimiterWithProxies(db.Pool, cfg.RateLimitRPS, cfg.RateLimitBurst, trustedProxies)
+	sessionValidator := auth.NewSessionValidator(db)
+	sessionValidator.SetMFA(mfaSvc, cfg.MFARequiredForPrivileged)
+	rbacAdmin := rbac.NewAdminHandler(rbac.NewAdminService(db))
+	auditAdmin := rbac.NewAuditHandler(db)
 
 	healthApp := &App{Config: cfg, DB: db, Gateway: gatewayRegistry, ProviderHealth: providerHealth, RoutingRepo: routingRepo, OpsAlerts: opsStore, SalaryID: salaryID}
 	healthHandler := healthApp.AdminHealth
@@ -365,7 +603,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	router.Use(middleware.RequestID)
 	router.Use(middleware.Recover(log))
 	router.Use(middleware.AccessLog(log))
-	router.Use(middleware.SecurityHeaders)
+	router.Use(middleware.SecurityHeadersWithHSTS(cfg.IsProduction() && strings.HasPrefix(cfg.BaseURL, "https://")))
 	router.Use(middleware.CORS(cfg.CORSAllowedOrigins))
 	router.Use(middleware.LimitBody(1 << 20))
 
@@ -386,7 +624,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		// Unauthenticated auth endpoints (IP rate limited).
 		r.Group(func(r chi.Router) {
 			r.Use(rateLimiter.Middleware())
-			r.Route("/auth", authHandler.PublicRoutes)
+			r.Route("/auth", func(r chi.Router) {
+				authHandler.PublicRoutes(r)
+				mfaHandler.PreauthRoutes(r)
+			})
 		})
 		// Provider callbacks authenticate with signatures, not bearer tokens.
 		r.Group(func(r chi.Router) {
@@ -401,9 +642,10 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 		})
 		// Authenticated API (user rate limited, audited).
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.Authenticate(authSvc))
+			r.Use(middleware.AuthenticateWithSession(authSvc, sessionValidator))
 			r.Use(rateLimiter.Middleware())
-			r.Use(audit.Middleware(db, log))
+			r.Use(riskSvc.TouchMiddleware)
+			r.Use(audit.MiddlewareWithProxies(db, log, trustedProxies))
 			r.Route("/users", userHandler.Routes)
 			r.Route("/wallets", walletHandler.Routes)
 			beneficiaryHandler.Routes(r)
@@ -413,17 +655,118 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 			salaryIDHandler.Routes(r)
 			schedulerHandler.Routes(r)
 			paymentHandler.Routes(r)
+			approvalHandler.Routes(r)
+			mfaHandler.Routes(r)
+			riskHandler.Routes(r)
+			// Phase 13: granular permissions replace the binary admin role.
+			// Each subgroup requires its own permission (default-deny);
+			// the router cannot reach admin handlers without them.
 			r.Group(func(r chi.Router) {
-				r.Use(middleware.RequireRole("admin"))
-				ledgerHandler.AdminRoutes(r)
-				workerAdmin.Routes(r)
-				webhookHandler.AdminRoutes(r)
-				payoutAdmin.Routes(r)
-				paymentAdmin.Routes(r)
-				routingAdmin.Routes(r)
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermOpsRead))
 				r.Get("/admin/health", healthHandler)
-				salaryIDHandler.AdminRoutes(r)
-				opsAdmin.Routes(r)
+				// Phase 20: read-only recovery status (inspection is allowed
+				// during quarantine; clearance is operator-CLI-only, never
+				// an HTTP endpoint — no force-resume surface exists).
+				r.Get("/admin/recovery", func(w http.ResponseWriter, req *http.Request) {
+					st, err := recGate.State(req.Context())
+					if err != nil {
+						httpx.Error(w, http.StatusInternalServerError, "recovery_state_unavailable", "Recovery state is unavailable.")
+						return
+					}
+					httpx.JSON(w, http.StatusOK, map[string]any{
+						"epoch": st.Epoch, "quarantined": st.Quarantined,
+						"backup_digest_present": st.BackupDigest != "", "clearances": st.Clearances,
+					})
+				})
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermLedgerReconcileRead))
+				ledgerHandler.AdminRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermJobsRead))
+				workerAdmin.ReadRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermJobsRequeue))
+				workerAdmin.MutationRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermWebhooksRead))
+				webhookHandler.AdminReadRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermWebhooksReplay))
+				webhookHandler.AdminMutationRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermDiscrepanciesRead))
+				payoutAdmin.ReadRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermDiscrepanciesResolve))
+				payoutAdmin.MutationRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermProvidersRead))
+				paymentAdmin.Routes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRoutingRead))
+				routingAdmin.ReadRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRoutingVerify))
+				routingAdmin.VerifyRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRoutingFundingRecord))
+				routingAdmin.FundingRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRoutingControl))
+				routingAdmin.ControlRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermSalaryRead))
+				salaryIDHandler.AdminReadRoutes(r)
+			})
+			// Direction is decoded in-handler; the in-tx CheckInTx enforces
+			// salary:suspend vs salary:resume per direction (single mount —
+			// chi cannot mount one path with two method-identical routes).
+			salaryIDHandler.SuspendRoutes(r)
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermAlertsRead))
+				opsAdmin.ReadRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermAlertsResolve))
+				opsAdmin.MutationRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRolesAssign))
+				rbacAdmin.Routes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermAuditRead))
+				auditAdmin.Routes(r)
+			})
+			// Phase 16: independent risk review + policy governance.
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRiskReview))
+				riskHandler.ReviewRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRiskPolicyRead))
+				riskHandler.PolicyReadRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRiskPolicyPropose))
+				riskHandler.CreatePolicyRoutes(r)
+			})
+			r.Group(func(r chi.Router) {
+				r.Use(middleware.RequirePermission(sessionValidator.PermissionChecker(), rbac.PermRiskPolicyDecide))
+				riskHandler.ActivatePolicyRoutes(r)
 			})
 		})
 	})
@@ -435,11 +778,11 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger) (*App, error
 	})
 
 	return &App{
-		Config: cfg, Log: log, DB: db, Router: router, Queue: queue, Payout: payoutSvc,
-		Scheduler: schedulerSvc, SchedulerRepo: schedulerRepo, Notifications: notificationSvc,
+		Config: cfg, Log: log, DB: db, Router: router, Queue: queue, Payout: payoutSvc, RecoveryGate: recGate,
+		Scheduler: schedulerSvc, SchedulerRepo: schedulerRepo, IntegrityMonitor: integrityMonitorSvc, Notifications: notificationSvc,
 		Webhooks: webhookSvc, MonnifyWebhooks: monnifyWebhookSvc, Wallets: walletSvc, RateLimiter: rateLimiter, Gateway: gatewayRegistry,
 		Breakers: resilientPaystack.Breakers(), ProviderHealth: providerHealth, Metrics: metrics,
-		RoutingEngine: routingEngine, RoutingRepo: routingRepo, OpsAlerts: opsStore, SalaryID: salaryID,
+		RoutingEngine: routingEngine, RoutingRepo: routingRepo, OpsAlerts: opsStore, SalaryID: salaryID, KYC: kycSvc, Risk: riskSvc,
 	}, nil
 }
 
@@ -755,6 +1098,36 @@ func (a *App) NewRunner() *worker.Runner {
 	runner := worker.NewRunner(a.DB, a.Queue, a.Config.WorkerConcurrency, a.Config.WorkerPollInterval,
 		a.Config.WorkerLeaseDuration, a.Config.WorkerHeartbeatInterval, a.Config.WorkerDrainTimeout, a.Log)
 	runner.WithJobTimeout(a.Config.WorkerJobTimeout)
+	runner.WithRecoveryGate(a.RecoveryGate)
+	// Phase 18: throttled protected audit on lease loss (best-effort;
+	// fencing itself is enforced in-tx at mutation boundaries).
+	{
+		var mu sync.Mutex
+		last := map[string]time.Time{}
+		runner.WithLeaseLostHook(func(auth worker.Authority) {
+			mu.Lock()
+			prev := last[auth.JobType]
+			last[auth.JobType] = time.Now()
+			mu.Unlock()
+			if time.Since(prev) < time.Minute {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = a.DB.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+				return rbac.AppendAudit(ctx, tx, rbac.AuditEvent{
+					ActorType: "system", Action: "worker.lease_lost",
+					TargetType: "job", TargetID: auth.JobID.String(),
+					Outcome: rbac.AuditDenied, ReasonCode: "lease_lost",
+					Metadata: map[string]any{"job_type": auth.JobType, "worker_id": auth.WorkerID},
+				})
+			})
+		})
+	}
+	runner.Register(integritymonitor.JobType, func(ctx context.Context, payload json.RawMessage) error {
+		_, err := a.IntegrityMonitor.RunOnce(ctx)
+		return err
+	})
 	// Phase 10C.2: bounded evidence enrichment + Tier-A classification.
 	// Classification only — this job never distributes funds (10C.3 gates
 	// distribution on classification). Provider failures return an error
@@ -885,8 +1258,9 @@ func (a *App) NewRunner() *worker.Runner {
 		if s.AmountKobo != nil {
 			amount = *s.AmountKobo
 		}
-		if _, err := a.Payout.ExecuteScheduled(ctx, s.UserID, amount, s.AllowPartialDistribution, s.PayrollSourceID); err != nil {
-			if errors.Is(err, payout.ErrScheduleInsufficientIdentified) || errors.Is(err, payout.ErrAutoDistributionSuspended) || errors.Is(err, payout.ErrProvenanceDriftSuspended) {
+		scheduleKey := "schedule:" + id.String() + ":" + fmt.Sprint(s.NextRunAt.Unix())
+		if _, err := a.Payout.ExecuteScheduledRisk(ctx, s.UserID, amount, s.AllowPartialDistribution, s.PayrollSourceID, scheduleKey); err != nil {
+			if errors.Is(err, payout.ErrScheduleInsufficientIdentified) || errors.Is(err, payout.ErrAutoDistributionSuspended) || errors.Is(err, payout.ErrProvenanceDriftSuspended) || errors.Is(err, payout.ErrRiskHoldWhole) || errors.Is(err, payout.ErrRiskHeldDeposit) {
 				a.Log.Warn("scheduled split skipped: insufficient identified salary funds", "schedule_id", id)
 				var email, first string
 				if err := a.DB.Pool.QueryRow(ctx, `SELECT email, first_name FROM users WHERE id = $1`, s.UserID).Scan(&email, &first); err == nil {

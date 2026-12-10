@@ -169,6 +169,10 @@ func writeErr(w http.ResponseWriter, err error) {
 		httpx.Error(w, http.StatusConflict, "beneficiary_exists", "This beneficiary already exists.")
 	case errors.Is(err, ErrInvalidAccount):
 		httpx.Error(w, http.StatusUnprocessableEntity, "invalid_account", "The bank account could not be validated.")
+	case errors.Is(err, ErrRiskBlocked):
+		httpx.Error(w, http.StatusForbidden, "risk_blocked", "This change is blocked by a mandatory risk control.")
+	case errors.Is(err, ErrRiskHold):
+		httpx.Error(w, http.StatusConflict, "risk_hold", "This change is on hold pending verification.")
 	case errors.Is(err, ErrProviderUnavailable):
 		httpx.Error(w, http.StatusServiceUnavailable, "bank_provider_unavailable", "Banking services are not configured.")
 	default:

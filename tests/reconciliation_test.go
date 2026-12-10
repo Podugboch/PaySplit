@@ -197,6 +197,10 @@ func TestDedicatedWebhookToOwnAccountSplits(t *testing.T) {
 	email := "own-va@example.com"
 	token, _, userID := h.registerAndLogin(email)
 	h.collectionCustomerCode(token, userID)
+	// Phase 17: dedicated-channel deposits now require independent
+	// transaction verification when a verifier is configured; seed
+	// the provider-side transaction this webhook describes.
+	h.paystack.seedCollectionTransaction("own_va_ref", 6_000_000, "9999999999")
 	h.sendWebhook(map[string]any{
 		"event": "charge.success",
 		"data": map[string]any{

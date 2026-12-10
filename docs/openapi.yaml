@@ -1588,6 +1588,21 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
 
+  /v1/admin/recovery:
+    get:
+      tags: [Admin]
+      summary: Recovery quarantine status (read-only)
+      description: |
+        Admin only (ops:read). Phase 20 recovery boundary state: epoch,
+        quarantined flag, whether a backup digest is bound, and clearance
+        count. Inspection is always allowed; clearance is operator-CLI-only
+        (cmd/recovery-clear) and deliberately has no HTTP endpoint.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Recovery state }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
   /v1/admin/alerts:
     get:
       tags: [Admin]
@@ -1617,6 +1632,186 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { description: Open alert not found }
+
+  /v1/admin/rbac/assignments:
+    post:
+      tags: [Admin]
+      summary: Assign a role to a user (roles:assign)
+      description: |
+        Security administrators only. Delegation policy: no self-assignment,
+        emergency_admin is non-delegable, and the granter must hold every
+        permission of the target role (subset rule). Mandatory reason;
+        optional expiry. Recorded in the protected audit chain atomically.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, role, reason]
+              properties:
+                user_id: { type: string, format: uuid }
+                role: { type: string }
+                reason: { type: string, minLength: 3 }
+                expires_at: { type: string, format: date-time }
+      responses:
+        '201': { description: Assigned }
+        '400': { description: Invalid assignment (self-promotion or non-delegable role) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Admin]
+      summary: Revoke a role assignment (roles:assign)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, role]
+              properties:
+                user_id: { type: string, format: uuid }
+                role: { type: string }
+      responses:
+        '204': { description: Revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/audit/events:
+    get:
+      tags: [Admin]
+      summary: List protected audit events (audit:read)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 100 } }
+      responses:
+        '200': { description: Audit events (newest first) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/audit/verify:
+    post:
+      tags: [Admin]
+      summary: Verify the audit hash chain (audit:verify)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Verification result with head seq/hash }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/admin/audit/head:
+    get:
+      tags: [Admin]
+      summary: Current audit chain head (audit:read)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Chain head seq and hash (for external anchoring) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /v1/approvals/intents:
+    post:
+      tags: [Approvals]
+      summary: Create an approval intent (maker)
+      description: |
+        Maker-checker Phase 14. Creates an immutable PENDING intent for a
+        policy-governed operation. Maker must hold the operation's maker
+        permission. Idempotency-Key semantics via `idempotency_key` field
+        (unique per maker+operation).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operation_type, idempotency_key, reason]
+              properties:
+                operation_type: { type: string }
+                target_type: { type: string }
+                target_id: { type: string }
+                params: { type: object }
+                amount_kobo: { type: integer, format: int64 }
+                currency: { type: string, default: NGN }
+                destination_ref: { type: string }
+                reason: { type: string, minLength: 3 }
+                idempotency_key: { type: string }
+      responses:
+        '201': { description: Intent created (PENDING) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Duplicate idempotency key }
+    get:
+      tags: [Approvals]
+      summary: List intents awaiting this checker's decision
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+      responses:
+        '200': { description: Pending intents visible to the caller as checker }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/approvals/intents/{id}:
+    get:
+      tags: [Approvals]
+      summary: Inspect one approval intent
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Intent (maker, eligible checker, or auditor only) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Not found or not visible to caller }
+
+  /v1/approvals/intents/{id}/approve:
+    post:
+      tags: [Approvals]
+      summary: Approve an intent (checker, ≠ maker)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { reason: { type: string } } }
+      responses:
+        '200': { description: Decision recorded }
+        '400': { description: Self-approval rejected }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Duplicate decision or invalid state }
+
+  /v1/approvals/intents/{id}/reject:
+    post:
+      tags: [Approvals]
+      summary: Reject an intent (checker, ≠ maker)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, properties: { reason: { type: string } } }
+      responses:
+        '200': { description: Rejection recorded }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Duplicate decision or invalid state }
+
+  /v1/approvals/intents/{id}/cancel:
+    post:
+      tags: [Approvals]
+      summary: Cancel a pending intent (maker only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Cancelled }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { description: Invalid state }
 
   /v1/payroll-sources:
     get:
@@ -1752,6 +1947,160 @@ paths:
         '200': { description: Updated }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+  /v1/auth/mfa/enroll-totp:
+    post:
+      tags: [Auth]
+      summary: Begin TOTP enrollment (password re-entry required; creates a pending factor)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/enroll-totp/verify:
+    post:
+      tags: [Auth]
+      summary: Verify first TOTP code to activate the factor (recovery codes returned once)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/factors:
+    get:
+      tags: [Auth]
+      summary: List own MFA factors (non-secret metadata)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/factors/{id}:
+    delete:
+      tags: [Auth]
+      summary: Revoke an own factor (fresh step-up required; privileged last-factor removal denied)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/recovery-codes/regenerate:
+    post:
+      tags: [Auth]
+      summary: Regenerate recovery codes (password re-entry + fresh step-up; shown once)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/verify-totp:
+    post:
+      tags: [Auth]
+      summary: Verify an active TOTP factor to upgrade session assurance
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/verify-recovery:
+    post:
+      tags: [Auth]
+      summary: Redeem a recovery code (restricted assurance; other sessions revoked)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/stepup/initiate:
+    post:
+      tags: [Auth]
+      summary: Initiate an operation-bound step-up challenge (binds user/session/token-version/digest/intent)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/stepup/complete:
+    post:
+      tags: [Auth]
+      summary: Complete a step-up challenge with a TOTP code (evidence becomes single-use consumable)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/webauthn/registration/options:
+    post:
+      tags: [Auth]
+      summary: Begin WebAuthn passkey registration ceremony (user verification required)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/webauthn/registration/complete:
+    post:
+      tags: [Auth]
+      summary: Complete WebAuthn registration (ceremony token query param; credential JSON body)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/webauthn/authentication/options:
+    post:
+      tags: [Auth]
+      summary: Begin WebAuthn assertion (auth or stepup mode; user verification required)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/webauthn/authentication/complete:
+    post:
+      tags: [Auth]
+      summary: Complete WebAuthn assertion (ceremony token query param; credential JSON body)
+      security: [{BearerAuth: []}]
+  /v1/auth/mfa/login/complete-totp:
+    post:
+      tags: [Auth]
+      summary: Complete multi-stage login with TOTP (pre-auth challenge; no security because unauthenticated by design)
+      security: []
+  /v1/auth/mfa/login/complete-recovery:
+    post:
+      tags: [Auth]
+      summary: Complete multi-stage login with a recovery code (restricted session)
+      security: []
+  /v1/auth/mfa/login/enroll-totp:
+    post:
+      tags: [Auth]
+      summary: Privileged bootstrap enrollment begin (login_enroll pre-auth challenge)
+      security: []
+  /v1/auth/mfa/login/enroll-totp/verify:
+    post:
+      tags: [Auth]
+      summary: Privileged bootstrap enrollment verify+activate; issues AAL2 session and recovery codes once
+      security: []
+  /v1/auth/mfa/preauth/webauthn/options:
+    post:
+      tags: [Auth]
+      summary: Begin WebAuthn assertion for multi-stage login (pre-auth challenge)
+      security: []
+  /v1/auth/mfa/preauth/webauthn/complete:
+    post:
+      tags: [Auth]
+      summary: Complete WebAuthn login assertion; issues session
+      security: []
+  /v1/approvals/intents/digest:
+    post:
+      tags: [Approvals]
+      summary: Compute the canonical intent hash for maker step-up binding (maker permission required)
+      security: [{BearerAuth: []}]
+  /v1/risk/assessments:
+    get:
+      tags: [Risk]
+      summary: List own risk assessments
+      security: [{BearerAuth: []}]
+  /v1/risk/assessments/{id}:
+    get:
+      tags: [Risk]
+      summary: Get one risk assessment (owner or risk reviewer; step-up digest owner-only)
+      security: [{BearerAuth: []}]
+  /v1/risk/review-queue:
+    get:
+      tags: [Risk]
+      summary: List assessments awaiting independent review (risk:review)
+      security: [{BearerAuth: []}]
+  /v1/risk/assessments/{id}/review:
+    post:
+      tags: [Risk]
+      summary: Record independent review decision (risk:review; self-review forbidden)
+      security: [{BearerAuth: []}]
+  /v1/devices:
+    get:
+      tags: [Risk]
+      summary: List own recognized devices
+      security: [{BearerAuth: []}]
+    post:
+      tags: [Risk]
+      summary: Enroll current device (sets HttpOnly paysplit_device cookie)
+      security: [{BearerAuth: []}]
+  /v1/devices/{id}:
+    delete:
+      tags: [Risk]
+      summary: Revoke one own device
+      security: [{BearerAuth: []}]
+  /v1/admin/risk/policies:
+    get:
+      tags: [Risk]
+      summary: List risk policy versions (risk:policy:read)
+      security: [{BearerAuth: []}]
+    post:
+      tags: [Risk]
+      summary: Create inactive risk policy draft (risk:policy:propose)
+      security: [{BearerAuth: []}]
+  /v1/admin/risk/parity:
+    get:
+      tags: [Risk]
+      summary: Observe-mode parity aggregates (risk:policy:read)
+      security: [{BearerAuth: []}]
+  /v1/admin/risk/policies/{id}/activate:
+    post:
+      tags: [Risk]
+      summary: Activate risk policy via consumed risk.policy.activate approval intent (risk:policy:decide)
+      security: [{BearerAuth: []}]
+
 components:
   securitySchemes:
     bearerAuth:

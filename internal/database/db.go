@@ -4,10 +4,11 @@ package database
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
-	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -35,6 +36,10 @@ type Querier interface {
 type DB struct {
 	Pool *pgxpool.Pool
 }
+
+// WrapPool wraps an existing pool (used where a component owns its pool
+// but callers need a *DB for transactional helpers).
+func WrapPool(pool *pgxpool.Pool) *DB { return &DB{Pool: pool} }
 
 // Open creates and verifies a connection pool.
 func Open(ctx context.Context, url string, maxConns, minConns int32, statementTimeout ...time.Duration) (*DB, error) {
@@ -208,7 +213,7 @@ func RetryOperation(ctx context.Context, maxAttempts int, fn func() error) error
 			return err
 		}
 		backoff := time.Duration(25<<attempt) * time.Millisecond
-		backoff += time.Duration(rand.IntN(20)) * time.Millisecond
+		backoff += time.Duration(jitterInt(20)) * time.Millisecond
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -216,6 +221,20 @@ func RetryOperation(ctx context.Context, maxAttempts int, fn func() error) error
 		}
 	}
 	return err
+}
+
+// jitterInt returns a crypto/rand int in [0,n) for retry jitter
+// (Phase 19: gosec G404 — jitter is not security-critical, but the
+// crypto source removes the weak-random finding class entirely).
+func jitterInt(n int64) int64 {
+	if n <= 1 {
+		return 0
+	}
+	var b [8]byte
+	if _, err := cryptorand.Read(b[:]); err != nil {
+		return 0
+	}
+	return int64(binary.LittleEndian.Uint64(b[:]) % uint64(n)) // #nosec G115 -- modulo result is < n (int64-bounded) by construction
 }
 
 func isRetryableTxError(err error) bool {

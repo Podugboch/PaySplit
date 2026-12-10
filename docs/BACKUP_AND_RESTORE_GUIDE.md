@@ -1,7 +1,17 @@
-# Backup and Restore Guide (Phase 7)
+# Backup and Restore Guide (Phase 7; updated Phase 20)
 
 Date: 2026-12-06 · Scripts: `scripts/backup-postgres.sh`,
 `scripts/restore-postgres.sh` (pg_dump/psql where available).
+
+> **Phase 20 supersession:** the plaintext flow below is retained for local
+> development only. Production backups MUST use the authenticated flow:
+> `scripts/backup-encrypted.sh` (gpg + Ed25519-signed manifest, requires
+> `BACKUP_SIGNING_KEY`/`BACKUP_KEY_ID`/`BACKUP_ENV_ID`),
+> `scripts/verify-backup.sh` (strict verification incl. freshness), and
+> `scripts/restore-encrypted.sh` (verify → restore isolated → set recovery
+> quarantine). Keep signing keys, passphrases, and the trusted freshness
+> index under independent operator custody. A `.sha256` sidecar alone
+> is NOT authenticity.
 
 ## What is backed up
 

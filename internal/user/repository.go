@@ -16,12 +16,12 @@ type Repository struct{}
 func NewRepository() *Repository { return &Repository{} }
 
 const userColumns = `id, email, password_hash, first_name, last_name, phone, role, status,
-	email_verified_at, kyc_status, kyc_tier, created_at, updated_at`
+	token_version, email_verified_at, kyc_status, kyc_tier, created_at, updated_at`
 
 func scanUser(row pgx.Row) (*User, error) {
 	var u User
 	err := row.Scan(&u.ID, &u.Email, &u.PasswordHash, &u.FirstName, &u.LastName, &u.Phone,
-		&u.Role, &u.Status, &u.EmailVerifiedAt, &u.KYCStatus, &u.KYCTier, &u.CreatedAt, &u.UpdatedAt)
+		&u.Role, &u.Status, &u.TokenVersion, &u.EmailVerifiedAt, &u.KYCStatus, &u.KYCTier, &u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
 		return nil, database.MapError(err)
 	}
@@ -32,9 +32,9 @@ func scanUser(row pgx.Row) (*User, error) {
 func (r *Repository) Create(ctx context.Context, q database.Querier, u *User) error {
 	err := q.QueryRow(ctx, `INSERT INTO users (email, password_hash, first_name, last_name, phone)
 		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, role, status, kyc_status, kyc_tier, created_at, updated_at`,
+		RETURNING id, role, status, token_version, kyc_status, kyc_tier, created_at, updated_at`,
 		u.Email, u.PasswordHash, u.FirstName, u.LastName, u.Phone).
-		Scan(&u.ID, &u.Role, &u.Status, &u.KYCStatus, &u.KYCTier, &u.CreatedAt, &u.UpdatedAt)
+		Scan(&u.ID, &u.Role, &u.Status, &u.TokenVersion, &u.KYCStatus, &u.KYCTier, &u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
 		return database.MapError(err)
 	}
@@ -89,6 +89,36 @@ func (r *Repository) UpdatePassword(ctx context.Context, q database.Querier, id 
 		return database.ErrNotFound
 	}
 	return nil
+}
+
+// BumpTokenVersion increments the account security version, revoking every
+// outstanding access token (session rows are revoked separately by auth).
+func (r *Repository) BumpTokenVersion(ctx context.Context, q database.Querier, id uuid.UUID) error {
+	tag, err := q.Exec(ctx, `UPDATE users SET token_version = token_version + 1, updated_at = now() WHERE id = $1`, id)
+	if err != nil {
+		return database.MapError(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return database.ErrNotFound
+	}
+	return nil
+}
+
+// SetStatus changes account status and bumps the token version, so a
+// suspension (or reactivation) immediately invalidates live sessions.
+func (r *Repository) SetStatus(ctx context.Context, q database.Querier, id uuid.UUID, status string) (*User, error) {
+	return scanUser(q.QueryRow(ctx, `UPDATE users
+		SET status = $2, token_version = token_version + 1, updated_at = now()
+		WHERE id = $1 RETURNING `+userColumns, id, status))
+}
+
+// SetRole changes account role and bumps the token version, so demotion
+// (or promotion) takes effect on the very next request rather than at
+// access-token expiry.
+func (r *Repository) SetRole(ctx context.Context, q database.Querier, id uuid.UUID, role string) (*User, error) {
+	return scanUser(q.QueryRow(ctx, `UPDATE users
+		SET role = $2, token_version = token_version + 1, updated_at = now()
+		WHERE id = $1 RETURNING `+userColumns, id, role))
 }
 
 // UpdateKYC persists the KYC state machine outcome on the user.

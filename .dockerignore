@@ -1,0 +1,18 @@
+# Phase 19: keep secrets, VCS history and build/test residue out of the
+# image build context (Dockerfile does `COPY . .` in the builder stage).
+.git/
+.github/
+.env
+.env.*
+!.env.example
+backups/
+dist/
+bin/
+tmp/
+coverage*
+*.coverprofile
+profile.cov
+*.test
+*.out
+paysplit-sbom.cyclonedx.json
+*.tar.gz

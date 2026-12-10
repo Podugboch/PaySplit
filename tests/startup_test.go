@@ -26,7 +26,9 @@ func TestAPIAndWorkerProcessesStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	binDir := t.TempDir()
-	build := exec.Command("go", "build", "-o", binDir, "./cmd/api", "./cmd/worker")
+	// -buildvcs=false: the test must not depend on VCS state of the
+	// checkout's parent directories (spurious .git dirs break stamping).
+	build := exec.Command("go", "build", "-buildvcs=false", "-o", binDir, "./cmd/api", "./cmd/worker")
 	build.Dir = root
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build binaries: %v\n%s", err, out)

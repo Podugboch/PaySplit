@@ -8,6 +8,7 @@ import (
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/httpx"
 	"github.com/Podugboch/PaySplit/internal/middleware"
+	"github.com/Podugboch/PaySplit/internal/rbac"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -23,8 +24,13 @@ func NewHandler(store *Store) *Handler { return &Handler{store: store} }
 
 // Routes mounts /admin/alerts endpoints on an already-authenticated,
 // admin-only router.
-func (h *Handler) Routes(r chi.Router) {
+// ReadRoutes mounts alert reads (permission-gated by the router).
+func (h *Handler) ReadRoutes(r chi.Router) {
 	r.Get("/admin/alerts", h.list)
+}
+
+// MutationRoutes mounts alert resolution (privileged mutation).
+func (h *Handler) MutationRoutes(r chi.Router) {
 	r.Post("/admin/alerts/{id}/resolve", h.resolve)
 }
 
@@ -53,7 +59,20 @@ func (h *Handler) resolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := middleware.UserID(r.Context()).String()
-	ok, err := h.store.Resolve(r.Context(), id, actor)
+	uid := middleware.UserID(r.Context())
+	var ok bool
+	err = rbac.PrivilegedTx(r.Context(), h.store.db(), rbac.NewRepository(), uid,
+		rbac.PermAlertsResolve, "alert.resolve", "operational_alert", id.String(),
+		middleware.RequestIDFrom(r), middleware.ClientIP(r), nil,
+		func(tx pgx.Tx) error {
+			var rerr error
+			ok, rerr = h.store.ResolveTx(r.Context(), tx, id, actor)
+			return rerr
+		})
+	if err == rbac.ErrForbidden {
+		httpx.Error(w, http.StatusForbidden, "forbidden", "You do not have permission to perform this action.")
+		return
+	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, database.ErrNotFound) {
 			httpx.Error(w, http.StatusNotFound, "not_found", "Alert not found.")

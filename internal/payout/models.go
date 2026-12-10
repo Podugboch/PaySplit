@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Podugboch/PaySplit/internal/split"
 	"github.com/google/uuid"
 )
 
@@ -20,23 +21,27 @@ const (
 
 // Payout is an outgoing bank transfer.
 type Payout struct {
-	ID                uuid.UUID  `json:"id"`
-	UserID            uuid.UUID  `json:"user_id"`
-	ExecutionID       uuid.UUID  `json:"execution_id"`
-	AllocationID      uuid.UUID  `json:"allocation_id"`
-	BeneficiaryID     uuid.UUID  `json:"beneficiary_id"`
-	AmountKobo        int64      `json:"amount_kobo"`
-	Reference         string     `json:"reference"`
-	Provider          string     `json:"provider"`
-	RecipientCode     string     `json:"-"`
-	Status            string     `json:"status"`
-	TransferCode      *string    `json:"transfer_code,omitempty"`
-	ProviderReference *string    `json:"provider_reference,omitempty"`
-	Attempts          int        `json:"attempts"`
-	LastError         *string    `json:"last_error,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
-	UpdatedAt         time.Time  `json:"updated_at"`
-	ProcessedAt       *time.Time `json:"processed_at,omitempty"`
+	ID            uuid.UUID `json:"id"`
+	UserID        uuid.UUID `json:"user_id"`
+	ExecutionID   uuid.UUID `json:"execution_id"`
+	AllocationID  uuid.UUID `json:"allocation_id"`
+	BeneficiaryID uuid.UUID `json:"beneficiary_id"`
+	AmountKobo    int64     `json:"amount_kobo"`
+	Reference     string    `json:"reference"`
+	Provider      string    `json:"provider"`
+	RecipientCode string    `json:"-"`
+	// Phase 16 hardening: destination snapshot at creation, revalidated
+	// at worker submission (version mismatch or recipient change blocks).
+	BeneficiaryVersion int        `json:"beneficiary_version,omitempty"`
+	DestinationDigest  string     `json:"-"`
+	Status             string     `json:"status"`
+	TransferCode       *string    `json:"transfer_code,omitempty"`
+	ProviderReference  *string    `json:"provider_reference,omitempty"`
+	Attempts           int        `json:"attempts"`
+	LastError          *string    `json:"last_error,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	ProcessedAt        *time.Time `json:"processed_at,omitempty"`
 }
 
 // SalaryDeposit is an incoming salary payment.
@@ -54,6 +59,13 @@ type SalaryDeposit struct {
 	// non_salary_confirmed / held_reversed). Automatic distribution is
 	// gated on salary_eligible (Phase 10C.3).
 	ClassificationStatus string `json:"classification_status"`
+	// RiskHold is the Phase 16 deposit-velocity distribution hold
+	// (DepositDailyKobo): crediting already happened (provider fact);
+	// automatic distribution is held until owner confirmation.
+	RiskHold bool `json:"risk_hold,omitempty"`
+	// SourceWebhookEventID is the originating webhook event (Phase 18
+	// conflict-serialization boundary); nil for reconciled deposits.
+	SourceWebhookEventID *uuid.UUID `json:"-"`
 }
 
 // Payment intent states. An intent is the canonical record of a provider
@@ -124,8 +136,15 @@ var (
 	// are debited and no submission is made until an administrator
 	// resolves the discrepancy.
 	ErrContradictoryEvidence = errors.New("contradictory provider evidence requires administrator reconciliation")
+	ErrApprovalRequired      = errors.New("payout: approval intent required for retry")
 	// ErrOwnershipEvidenceRequired means tier < 2 (no liveness-backed
 	// ownership evidence): payouts/retries are refused regardless of the
 	// numeric tier limits configuration.
 	ErrOwnershipEvidenceRequired = errors.New("ownership verification (face match with liveness) is required before payouts")
+	// Phase 16 risk decisions (intent/evidence never burned on these).
+	ErrRiskBlocked = errors.New("risk: payout blocked")
+	ErrRiskHold    = errors.New("risk: payout held pending additional controls")
+	// Aliases of the split-package sentinels (single error identity).
+	ErrRiskHeldDeposit = split.ErrRiskHeldDeposit
+	ErrRiskHoldWhole   = split.ErrRiskHoldWhole
 )

@@ -74,6 +74,51 @@ func TestRefreshTokenHashing(t *testing.T) {
 	}
 }
 
+func TestSessionBoundAccessTokenRoundTrip(t *testing.T) {
+	m := NewTokenManager("01234567890123456789012345678901", "pepper", "paysplit", "paysplit-api",
+		15*time.Minute, time.Hour)
+	u := testUser()
+	sid := uuid.New()
+	raw, _, err := m.GenerateAccessTokenForSession(u, sid, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := m.ParseAccessToken(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.SessionID != sid || p.TokenVersion != 7 {
+		t.Fatalf("session binding lost: %+v", p)
+	}
+	// Legacy sessionless tokens parse (for compat) but carry no session —
+	// production middleware rejects them (see middleware tests).
+	legacy, _, _ := m.GenerateAccessToken(u)
+	lp, err := m.ParseAccessToken(legacy)
+	if err != nil || lp.SessionID != uuid.Nil {
+		t.Fatalf("legacy token principal: %+v err=%v", lp, err)
+	}
+}
+
+func TestPepperedOneTimeTokens(t *testing.T) {
+	m := NewTokenManager("01234567890123456789012345678901", "pepper-one", "paysplit", "paysplit-api",
+		15*time.Minute, time.Hour)
+	raw, hash, err := m.NewOneTimeToken()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw == hash || m.HashOneTimeToken(raw) != hash {
+		t.Fatal("peppered one-time hash mismatch")
+	}
+	if hash == HashOneTimeToken(raw) {
+		t.Fatal("peppered hash must differ from legacy unpeppered hash")
+	}
+	other := NewTokenManager("01234567890123456789012345678901", "pepper-two", "paysplit", "paysplit-api",
+		15*time.Minute, time.Hour)
+	if other.HashOneTimeToken(raw) == hash {
+		t.Fatal("one-time pepper is not applied")
+	}
+}
+
 func TestOneTimeTokens(t *testing.T) {
 	raw, hash, err := NewOneTimeToken()
 	if err != nil {

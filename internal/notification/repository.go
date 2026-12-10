@@ -2,6 +2,7 @@ package notification
 
 import (
 	"context"
+	"time"
 
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/google/uuid"
@@ -15,12 +16,12 @@ type Repository struct{}
 func NewRepository() *Repository { return &Repository{} }
 
 const columns = `id, user_id, channel, type, recipient, subject, body, status,
-	provider_reference, error, attempts, sent_at, created_at, updated_at, dedupe_key`
+	provider_reference, error, attempts, sent_at, created_at, updated_at, dedupe_key, token_ciphertext`
 
 func scan(row pgx.Row) (*Notification, error) {
 	var n Notification
 	err := row.Scan(&n.ID, &n.UserID, &n.Channel, &n.Type, &n.Recipient, &n.Subject, &n.Body, &n.Status,
-		&n.ProviderReference, &n.Error, &n.Attempts, &n.SentAt, &n.CreatedAt, &n.UpdatedAt, &n.DedupeKey)
+		&n.ProviderReference, &n.Error, &n.Attempts, &n.SentAt, &n.CreatedAt, &n.UpdatedAt, &n.DedupeKey, &n.TokenCiphertext)
 	if err != nil {
 		return nil, database.MapError(err)
 	}
@@ -36,6 +37,52 @@ func (r *Repository) Create(ctx context.Context, q database.Querier, n *Notifica
 		n.UserID, n.Channel, n.Type, n.Recipient, n.Subject, n.Body).
 		Scan(&n.ID, &n.Status, &n.CreatedAt, &n.UpdatedAt)
 	return database.MapError(err)
+}
+
+// CreateWithTokenCiphertext inserts a pending notification whose one-time
+// token exists only as ciphertext (see token_crypto.go). The caller must
+// pre-allocate n.ID: the ciphertext AAD binds this immutable record id, so
+// it has to exist before encryption. A zero id is generated here as a
+// safety net, but then v2 binding cannot be used by the caller.
+func (r *Repository) CreateWithTokenCiphertext(ctx context.Context, q database.Querier, n *Notification) error {
+	if n.ID == uuid.Nil {
+		n.ID = uuid.New()
+	}
+	err := q.QueryRow(ctx, `INSERT INTO notifications
+		(id, user_id, channel, type, recipient, subject, body, status, token_ciphertext)
+		VALUES ($8, $1, $2, $3, $4, $5, $6, 'pending', $7)
+		RETURNING id, status, created_at, updated_at`,
+		n.UserID, n.Channel, n.Type, n.Recipient, n.Subject, n.Body, n.TokenCiphertext, n.ID).
+		Scan(&n.ID, &n.Status, &n.CreatedAt, &n.UpdatedAt)
+	return database.MapError(err)
+}
+
+// ClearTokenCiphertext wipes encrypted token material after delivery.
+func (r *Repository) ClearTokenCiphertext(ctx context.Context, q database.Querier, id uuid.UUID) error {
+	_, err := q.Exec(ctx, `UPDATE notifications SET token_ciphertext = NULL, updated_at = now() WHERE id = $1`, id)
+	return database.MapError(err)
+}
+
+// PurgeExpiredTokenCiphertexts wipes encrypted token material whose
+// underlying one-time token has expired (reset 1h, verification 24h).
+func (r *Repository) PurgeExpiredTokenCiphertexts(ctx context.Context, q database.Querier) error {
+	_, err := q.Exec(ctx, `UPDATE notifications SET token_ciphertext = NULL
+		WHERE token_ciphertext IS NOT NULL AND (
+			(type = 'password_reset' AND created_at < now() - interval '1 hour') OR
+			(type = 'email_verification' AND created_at < now() - interval '24 hours') OR
+			(type NOT IN ('password_reset','email_verification') AND created_at < now() - interval '24 hours'))`)
+	return database.MapError(err)
+}
+
+// PurgeExpiredBodies blanks bodies of terminal notifications older than
+// the retention cutoff (metadata retained for audit/dedupe evidence).
+func (r *Repository) PurgeExpiredBodies(ctx context.Context, q database.Querier, olderThan time.Time) (int64, error) {
+	tag, err := q.Exec(ctx, `UPDATE notifications SET body = '', updated_at = now()
+		WHERE status IN ('sent', 'failed') AND created_at < $1 AND body <> ''`, olderThan)
+	if err != nil {
+		return 0, database.MapError(err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // GetByID loads a notification.

@@ -380,6 +380,12 @@ func (s *Service) ConfirmSalary(ctx context.Context, tx pgx.Tx, userID, depositI
 	if exists {
 		return ErrInvalidTransition
 	}
+	// Phase 16 hardening (§D): salary-provenance confirmation does NOT
+	// clear a deposit-velocity distribution hold. The restriction is
+	// independent of provenance: only an approved independent risk
+	// review (record_risk_review path) clears `risk_hold`. Allocation
+	// to identified proceeds (provenance truth); distribution gates
+	// on risk_hold separately.
 	return s.AllocateToIdentified(ctx, tx, userID, depositID, sourceID,
 		"user:"+userID.String(), "owner_confirmation", "confirm:"+depositID.String())
 }

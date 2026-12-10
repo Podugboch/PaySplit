@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/Podugboch/PaySplit/internal/config"
 	"github.com/Podugboch/PaySplit/internal/database"
 	"github.com/Podugboch/PaySplit/internal/ledger"
+	"github.com/Podugboch/PaySplit/internal/notification"
 	"github.com/Podugboch/PaySplit/internal/payment/paystack"
 	"github.com/Podugboch/PaySplit/internal/salaryid"
 	"github.com/Podugboch/PaySplit/internal/testsupport"
@@ -69,6 +71,7 @@ func newHarness(t *testing.T) *harness {
 	mn := newFakeMonnify(t)
 	cfg := testConfig(sharedDSN, ps.server.URL, bt.server.URL, mn.server.URL)
 	ctx, cancel := context.WithCancel(context.Background())
+	ctx = worker.ContextWithInternalOrigin(ctx, "test-harness")
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	a, err := app.New(ctx, cfg, log)
 	if err != nil {
@@ -85,6 +88,26 @@ func newHarness(t *testing.T) *harness {
 	return h
 }
 
+// pgCacheDir points embedded-postgres at the home-extracted binary cache
+// when present (offline environments), else a per-test cache dir.
+func pgCacheDir(root string) string {
+	home, _ := os.UserHomeDir()
+	cand := filepath.Join(home, "work/.pgbin/cache")
+	if _, err := os.Stat(filepath.Join(cand, "embedded-postgres-binaries-linux-amd64-18.3.0.txz")); err == nil {
+		return cand
+	}
+	return filepath.Join(root, "cache")
+}
+
+func pgCachePathForVersion(fallback string) string {
+	home, _ := os.UserHomeDir()
+	cand := filepath.Join(home, "work/.pgbin/cache")
+	if _, err := os.Stat(filepath.Join(cand, "embedded-postgres-binaries-linux-amd64-18.3.0.txz")); err == nil {
+		return cand
+	}
+	return fallback
+}
+
 func testConfig(dsn, paystackURL, bytidURL, monnifyURL string) *config.Config {
 	return &config.Config{
 		Env: "test", AppName: "PaySplit Test", BaseURL: "http://localhost",
@@ -93,6 +116,8 @@ func testConfig(dsn, paystackURL, bytidURL, monnifyURL string) *config.Config {
 		RequestTimeout: 10 * time.Second,
 		JWTSecret:      strings.Repeat("j", 48), JWTIssuer: "paysplit", JWTAudience: "paysplit-api",
 		AccessTTL: 15 * time.Minute, RefreshTTL: time.Hour, RefreshPepper: "test-refresh-pepper",
+		// Phase 12 synthetic field-encryption keyring (test-only material).
+		DataEncryptionKeys: "v1:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", DataEncryptionCurrentKID: "v1",
 		PasswordMinLength: 10, EmailVerificationRequired: false,
 		PaymentProvider: "paystack",
 		PaystackEnabled: true, PaystackSecretKey: "sk_test_secret", PaystackBaseURL: paystackURL,
@@ -124,6 +149,34 @@ func testConfig(dsn, paystackURL, bytidURL, monnifyURL string) *config.Config {
 			{PayoutPerTransactionKobo: 100_000_000_000, PayoutDailyKobo: 1_000_000_000_000, DepositDailyKobo: 1_000_000_000_000},
 		},
 	}
+}
+
+// latestAuthToken decrypts the newest one-time token persisted (encrypted)
+// for the given notification type. Also asserts the plaintext token never
+// appears in the stored body (Phase 11 outbox hardening).
+func (h *harness) latestAuthToken(typ string) string {
+	h.t.Helper()
+	var ct *string
+	var recipient, subject string
+	var notifID uuid.UUID
+	if err := h.db.Pool.QueryRow(h.ctx, `SELECT token_ciphertext, recipient, subject, id FROM notifications WHERE type = $1 ORDER BY created_at DESC LIMIT 1`, typ).Scan(&ct, &recipient, &subject, &notifID); err != nil {
+		h.t.Fatalf("read %s ciphertext: %v", typ, err)
+	}
+	if ct == nil || *ct == "" {
+		h.t.Fatalf("no token ciphertext for %s (body must not carry plaintext tokens)", typ)
+	}
+	tok, err := notification.DecryptTokenAny(h.cfg.RefreshPepper, notifID.String(), typ, recipient, subject, "token_ciphertext", *ct)
+	if err != nil {
+		h.t.Fatalf("decrypt %s token: %v", typ, err)
+	}
+	var body string
+	if err := h.db.Pool.QueryRow(h.ctx, `SELECT body FROM notifications WHERE type = $1 ORDER BY created_at DESC LIMIT 1`, typ).Scan(&body); err != nil {
+		h.t.Fatal(err)
+	}
+	if strings.Contains(body, tok) {
+		h.t.Fatalf("plaintext token persisted in notification body for %s", typ)
+	}
+	return tok
 }
 
 // do performs an API request and decodes a JSON object response.
@@ -230,8 +283,9 @@ func (h *harness) sendDeposit(reference string, amountKobo int64, email string) 
 	payload := map[string]any{
 		"event": "charge.success",
 		"data": map[string]any{
-			"id": time.Now().UnixNano(), "reference": reference, "amount": amountKobo,
-			"status": "success", "paid_at": time.Now().UTC().Format(time.RFC3339),
+			// Stable id/paid_at: provider redeliveries are exact resends.
+			"id": 424242, "reference": reference, "amount": amountKobo,
+			"status": "success", "paid_at": "2024-01-01T00:00:00Z",
 			"customer":      map[string]any{"email": email, "customer_code": "CUS_test"},
 			"authorization": map[string]any{"channel": "dedicated_nuban", "receiver_bank_account_number": account},
 		},
@@ -669,6 +723,10 @@ type fakePaystack struct {
 	// Used by process-crash tests to kill a real worker mid-submission.
 	transferGate    chan struct{}
 	transferEntered chan struct{}
+	// verifyGate blocks transaction verification until closed
+	// (Phase 18 conflict-during-verification deterministic test).
+	verifyGate    chan struct{}
+	verifyEntered chan struct{}
 }
 
 func newFakePaystack(t *testing.T) *fakePaystack {
@@ -800,6 +858,22 @@ func newFakePaystack(t *testing.T) *fakePaystack {
 		write(w, list)
 	})
 	mux.HandleFunc("/transaction/verify/", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		gate, entered := f.verifyGate, f.verifyEntered
+		f.mu.Unlock()
+		if gate != nil {
+			if entered != nil {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+				return
+			}
+		}
 		ref := strings.TrimPrefix(r.URL.Path, "/transaction/verify/")
 		f.mu.Lock()
 		fail := f.failVerify
@@ -872,6 +946,24 @@ func (f *fakePaystack) dropNextVerifyN(n int) {
 
 // failVerifyTransactions toggles a transient collection-verification
 // outage (reversal monitoring must skip without marking progress).
+// gateVerifyTransactions blocks verification responses until the
+// returned channel is closed; entered signals the first blocked call.
+func (f *fakePaystack) gateVerifyTransactions() (release func(), entered <-chan struct{}) {
+	gate := make(chan struct{})
+	ent := make(chan struct{}, 1)
+	f.mu.Lock()
+	f.verifyGate = gate
+	f.verifyEntered = ent
+	f.mu.Unlock()
+	return func() {
+		f.mu.Lock()
+		f.verifyGate = nil
+		f.verifyEntered = nil
+		f.mu.Unlock()
+		close(gate)
+	}, ent
+}
+
 func (f *fakePaystack) failVerifyTransactions(v bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

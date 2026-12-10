@@ -31,7 +31,7 @@ func TestPhase10C1MigrationBackfillAndRollback(t *testing.T) {
 		Password("postgres").
 		RuntimePath(runtimePath).
 		DataPath(dataPath).
-		CachePath(cachePath).
+		CachePath(pgCachePathForVersion(cachePath)).
 		Logger(nil)
 	pg := embeddedpostgres.NewDatabase(cfg)
 	if err := pg.Start(); err != nil {
@@ -91,8 +91,8 @@ func TestPhase10C1MigrationBackfillAndRollback(t *testing.T) {
 	if err := database.Migrate(ctx, dsn, migrations.FS); err != nil {
 		t.Fatalf("migrate to v13: %v", err)
 	}
-	if v, err := database.MigrationVersion(ctx, dsn, migrations.FS); err != nil || v != 16 {
-		t.Fatalf("version=%d err=%v, want 16 (00013+00014+00015+00016)", v, err)
+	if v, err := database.MigrationVersion(ctx, dsn, migrations.FS); err != nil || v != 31 {
+		t.Fatalf("version=%d err=%v, want 31 (..00024)", v, err)
 	}
 	var avail, reserved int64
 	if err := pool.Pool.QueryRow(ctx, `SELECT available_balance, reserved_balance FROM wallets

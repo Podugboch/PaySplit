@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Podugboch/PaySplit/internal/database"
+	"github.com/Podugboch/PaySplit/internal/rbac"
 	"github.com/Podugboch/PaySplit/internal/user"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -38,19 +39,24 @@ const webhookTolerance = 5 * time.Minute
 
 // Service implements identity verification and KYC state transitions.
 type Service struct {
-	db            *database.DB
-	repo          *Repository
-	users         *user.Repository
-	provider      Provider
-	notifier      Notifier
-	log           *slog.Logger
-	limits        Limits
-	webhookSecret string
-	identityKeys  IdentityKeys
-	now           func() time.Time
+	db                    *database.DB
+	repo                  *Repository
+	users                 *user.Repository
+	provider              Provider
+	notifier              Notifier
+	log                   *slog.Logger
+	limits                Limits
+	webhookSecret         string
+	webhookSecretPrevious string
+	identityKeys          IdentityKeys
+	now                   func() time.Time
 }
 
 // NewService wires the KYC service.
+// SetPreviousWebhookSecret configures the previous Bytid signing
+// secret accepted only inside the operator-managed rotation window.
+func (s *Service) SetPreviousWebhookSecret(secret string) { s.webhookSecretPrevious = secret }
+
 func NewService(db *database.DB, repo *Repository, users *user.Repository, provider Provider,
 	notifier Notifier, log *slog.Logger, limits Limits, webhookSecret string, identityKeys IdentityKeys) *Service {
 	if notifier == nil {
@@ -65,6 +71,13 @@ func NewService(db *database.DB, repo *Repository, users *user.Repository, provi
 
 // Limits returns the configured tier policy.
 func (s *Service) Limits() Limits { return s.limits }
+
+// BackfillDemographicsEncryption encrypts legacy plaintext demographics
+// in bounded batches (Phase 12). Resumable and idempotent; intended for
+// the worker maintenance loop.
+func (s *Service) BackfillDemographicsEncryption(ctx context.Context, limit int) (int, error) {
+	return s.repo.BackfillDemographicsEncryption(ctx, s.db.Pool, limit)
+}
 
 // StatusResponse is the KYC summary returned to a user.
 type StatusResponse struct {
@@ -1025,7 +1038,23 @@ func (s *Service) HandleWebhook(ctx context.Context, body []byte, signatureHeade
 	if s.webhookSecret == "" {
 		return ErrNotConfigured
 	}
-	if !verifyBytidSignature(body, signatureHeader, s.webhookSecret, s.now()) {
+	// DB-authoritative time for the replay tolerance window.
+	var dbNow time.Time
+	if err := s.db.Pool.QueryRow(ctx, `SELECT now()`).Scan(&dbNow); err != nil {
+		return ErrInvalidWebhook
+	}
+	secrets := []string{s.webhookSecret}
+	if s.webhookSecretPrevious != "" && s.webhookSecretPrevious != s.webhookSecret {
+		secrets = append(secrets, s.webhookSecretPrevious)
+	}
+	verified := false
+	for _, secret := range secrets {
+		if verifyBytidSignature(body, signatureHeader, secret, dbNow) {
+			verified = true
+			break
+		}
+	}
+	if !verified {
 		return ErrInvalidWebhook
 	}
 	var env bytidWebhook
@@ -1035,9 +1064,28 @@ func (s *Service) HandleWebhook(ctx context.Context, body []byte, signatureHeade
 
 	sum := sha256.Sum256(body)
 	payloadHash := hex.EncodeToString(sum[:])
-	eventID, inserted, err := s.repo.RecordWebhookEvent(ctx, s.db.Pool, env.ID, env.Type, payloadHash)
+	eventID, inserted, conflict, existingHash, err := s.repo.RecordWebhookEvent(ctx, s.db.Pool, env.ID, env.Type, payloadHash)
 	if err != nil {
 		return err
+	}
+	if conflict {
+		// Same event ID, different payload: preserve original evidence,
+		// record a discrepancy, never process the conflicting payload.
+		detail := "existing_sha256=" + existingHash + " conflicting_sha256=" + payloadHash
+		_ = s.db.WithTx(ctx, pgx.TxOptions{}, func(tx pgx.Tx) error {
+			if _, ierr := tx.Exec(ctx, `INSERT INTO financial_discrepancies (kind, entity, entity_id, reference, severity, detail)
+				VALUES ('webhook_payload_mismatch','webhook_event',$1,$1,'high',$2)
+				ON CONFLICT (kind, entity, entity_id) DO NOTHING`, env.ID, detail); ierr != nil {
+				return ierr
+			}
+			return rbac.AppendAudit(ctx, tx, rbac.AuditEvent{
+				ActorType: "system", Action: "webhook.conflict_detected",
+				TargetType: "webhook_event", TargetID: eventID.String(),
+				Outcome: rbac.AuditSuccess, ReasonCode: "payload_mismatch",
+				Metadata: map[string]any{"provider": "bytid", "event_id": env.ID, "conflict_category": "same_id_different_payload"},
+			})
+		})
+		return nil
 	}
 	if !inserted {
 		existingID, status, err := s.repo.WebhookEventStatus(ctx, s.db.Pool, env.ID)
